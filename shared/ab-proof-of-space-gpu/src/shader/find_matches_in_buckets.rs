@@ -139,6 +139,9 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
     let index_within_chunk = local_invocation_id as usize / PARAM_M as usize;
     // Matches with a larger key are skipped, nothing is skipped until there is an overflow
     let mut max_key = Match::SENTINEL.cmp_key();
+    // The counter is not reset when matching is repeated, instead its value before that is
+    // subtracted, which avoids synchronizing invocations around the reset
+    let mut matches_counter_base = 0_u32;
 
     let matches_count = loop {
         // TODO: More idiomatic version currently doesn't compile:
@@ -183,12 +186,12 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
             if local_matches_count >= 1 {
                 // SAFETY: TODO: Probably should not be unsafe to begin with:
                 //  https://github.com/Rust-GPU/rust-gpu/pull/394#issuecomment-3316594485
-                let local_matches_offset = unsafe {
+                let local_matches_offset = (unsafe {
                     atomic_i_add::<_, { Scope::Workgroup }, const { Semantics::NONE }>(
                         matches_counter,
                         local_matches_count,
                     )
-                } as usize;
+                } - matches_counter_base) as usize;
 
                 // Matches that don't fit are dropped, which is handled after sorting
                 if local_matches_offset < MAX_BUCKET_SIZE {
@@ -202,7 +205,7 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
 
         workgroup_memory_barrier_with_group_sync();
 
-        let matches_count = *matches_counter;
+        let matches_count = *matches_counter - matches_counter_base;
 
         for index in ((matches_count + local_invocation_id) as usize..MAX_BUCKET_SIZE)
             .step_by(WORKGROUP_SIZE as usize)
@@ -223,14 +226,9 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
 
         // SAFETY: All matches are initialized when there was an overflow
         max_key = unsafe { matches[REDUCED_MATCHES_COUNT - 1].assume_init() }.cmp_key();
+        matches_counter_base += matches_count;
 
-        // Make sure all invocations have read the counter and the key before starting over
-        workgroup_memory_barrier_with_group_sync();
-
-        if local_invocation_id == 0 {
-            *matches_counter = 0;
-        }
-
+        // Make sure all invocations have read the key before matches are written again
         workgroup_memory_barrier_with_group_sync();
     };
 
