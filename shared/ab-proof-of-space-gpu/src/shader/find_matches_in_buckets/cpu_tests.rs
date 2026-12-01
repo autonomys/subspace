@@ -140,7 +140,7 @@ pub(in super::super) fn find_matches_in_buckets_correct<'a>(
                     // SAFETY: Iteration will stop before
                     // `REDUCED_MATCHES_COUNT + PARAM_M * 2` elements is inserted
                     unsafe { matches.get_unchecked_mut(next_match_index) }
-                        .write(m.second_second_position());
+                        .write(m.with_second_position());
                     next_match_index += 1;
                 }
             }

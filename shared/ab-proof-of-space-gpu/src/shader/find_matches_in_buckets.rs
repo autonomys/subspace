@@ -172,7 +172,7 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
             matches[local_matches_offset as usize].write(m);
 
             if local_matches_count == 2 {
-                matches[local_matches_offset as usize + 1].write(m.second_second_position());
+                matches[local_matches_offset as usize + 1].write(m.with_second_position());
             }
         }
     }
