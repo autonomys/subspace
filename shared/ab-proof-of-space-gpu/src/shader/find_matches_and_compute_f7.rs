@@ -5,8 +5,9 @@ mod gpu_tests;
 
 use crate::shader::compute_fn::compute_fn_impl;
 use crate::shader::constants::{
-    K, MAX_BUCKET_SIZE, NUM_BUCKETS, NUM_MATCH_BUCKETS, NUM_S_BUCKETS, PARAM_BC,
-    REDUCED_BUCKET_SIZE, REDUCED_MATCHES_COUNT,
+    BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS, K, MAX_BUCKET_SIZE, NUM_BUCKETS, NUM_MATCH_BUCKETS,
+    NUM_S_BUCKETS, PARAM_BC, REDUCED_BUCKET_SIZE, REDUCED_MATCHES_COUNT, binomial_upper_bound,
+    num_buckets,
 };
 use crate::shader::find_matches_in_buckets::{FindMatchesShared, find_matches_in_buckets_impl};
 #[cfg(target_arch = "spirv")]
@@ -31,10 +32,25 @@ const {
     assert!(crate::shader::find_matches_in_buckets::WORKGROUP_SIZE == WORKGROUP_SIZE);
 }
 
-const PROOFS_BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS: u8 = 128;
-/// Upper-bound estimation of the number of matched elements per s-bucket
+/// Upper bound of the number of matched elements per s-bucket, see `s_bucket_size_upper_bound()`
 pub const NUM_ELEMENTS_PER_S_BUCKET: usize =
-    proofs_bucket_upper_bound(PROOFS_BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS) as usize;
+    s_bucket_size_upper_bound(K, BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS);
+
+/// Smallest number of entries of the last table that no s-bucket exceeds with probability of at
+/// least `1 - 2^-security_bits`.
+///
+/// The first `k` bits of `y` define which of `2^k` buckets an entry belongs to, of which
+/// [`NUM_S_BUCKETS`] correspond to s-buckets, see [`little_endian_s_bucket()`]. The size of the last
+/// table is random, the bound covers the largest possible size, where every pair of buckets produces
+/// [`REDUCED_MATCHES_COUNT`] matches.
+const fn s_bucket_size_upper_bound(k: u8, security_bits: u8) -> usize {
+    binomial_upper_bound(
+        (num_buckets(k) - 1) * REDUCED_MATCHES_COUNT,
+        1.0 / (1_u64 << k) as f64,
+        NUM_S_BUCKETS,
+        security_bits,
+    )
+}
 
 // TODO: This data structure is quite large, could be compressed to a single `u64`, saving 1/3 of
 //  space
@@ -45,53 +61,6 @@ pub struct ProofTargets {
     pub absolute_position: u32,
     /// Left and right positions
     pub positions: [Position; 2],
-}
-
-/// Upper-bound estimation of the number of matched elements per s-bucket.
-///
-/// Buckets are defined by the lower `NUM_S_BUCKETS.ilog2()` bits of the values. This is based on a
-/// Chernoff bound for the Poisson distribution with mean `lambda = 1`, ensuring the probability
-/// that any bucket exceeds the bound is less than `2^{-security_bits}`. The bound is
-/// `lambda + ceil(sqrt(3 * lambda * (NUM_S_BUCKETS.ilog2() + security_bits) * ln(2)))`.
-/// Accounts for the filter to values in `0..NUM_S_BUCKETS-1` by using the expected number of
-/// remaining elements ~`NUM_S_BUCKETS`, distributed uniformly across all `NUM_S_BUCKETS` buckets.
-const fn proofs_bucket_upper_bound(security_bits: u8) -> u64 {
-    // Lambda is the expected number of entries in a bucket:
-    // ~`NUM_S_BUCKETS / NUM_S_BUCKETS = 1`
-    const LAMBDA: u64 = 1;
-    // Approximation of ln(2) as a fraction: `ln(2) ≈ LN2_NUM / LN2_DEN`.
-    // This allows integer-only computation of the square root term involving ln(2).
-    const LN2_NUM: u128 = 693_147;
-    const LN2_DEN: u128 = 1_000_000;
-
-    // `log2(NUM_S_BUCKETS) + security_bits` for the union bound over `NUM_S_BUCKETS` buckets
-    let ks = NUM_S_BUCKETS.ilog2() as u128 + security_bits as u128;
-    // Compute numerator for the expression under the square root:
-    // `3 * lambda * ks * LN2_NUM`
-    let num = 3u128 * LAMBDA as u128 * ks * LN2_NUM;
-    // Denominator for ln(2): `LN2_DEN`
-    let den = LN2_DEN;
-
-    let ceil_div = num.div_ceil(den);
-
-    // Binary search to find the smallest `x` such that `x * x >= ceil_div`,
-    // which computes `ceil(sqrt(num / den))` without floating-point.
-    // We use a custom binary search over `u64` range because binary search in the standard library
-    // operates on sorted slices, not directly on integer ranges for solving inequalities like this.
-    let mut low = 0u64;
-    let mut high = u64::MAX;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let left = (mid as u128) * (mid as u128);
-        if left >= ceil_div {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    let add_term = low;
-
-    LAMBDA + add_term
 }
 
 // TODO: Should be union, but it currently doesn't compile:

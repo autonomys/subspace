@@ -47,6 +47,11 @@ use subspace_core_primitives::pieces::Record;
 const COMPUTE_F1_SIMD_FACTOR: usize = 8;
 #[cfg(any(feature = "alloc", test))]
 const COMPUTE_FN_SIMD_FACTOR: usize = 16;
+/// Upper bound of the number of entries in a bucket, which must not be exceeded with overwhelming
+/// probability, see [`TABLE_1_BUCKET_SIZE_UPPER_BOUND`].
+///
+/// Not used on CPU, where buckets are truncated to [`REDUCED_BUCKET_SIZE`] instead, but other
+/// parameters are derived from it.
 const MAX_BUCKET_SIZE: usize = 512;
 #[cfg(any(feature = "alloc", test))]
 const BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS: u8 = 128;
@@ -189,51 +194,66 @@ fn compute_table_1_ys<'a, const K: u8>(
     unsafe { ys.assume_init_ref() }
 }
 
-/// Calculate a probabilistic upper bound on the Chia bucket size for a given `k` and
-/// `security_bits` (security level).
+/// Upper bound of the number of `y`s in any bucket of the first table, see
+/// [`bucket_size_upper_bound()`]
+#[cfg(feature = "alloc")]
+const TABLE_1_BUCKET_SIZE_UPPER_BOUND<const K: u8>: usize =
+    bucket_size_upper_bound(K, BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS);
+
+/// Smallest bucket size that no bucket of the first table exceeds with probability of at least
+/// `1 - 2^-security_bits`.
 ///
-/// This is based on a Chernoff bound for the Poisson distribution with mean
-/// `lambda = PARAM_BC / 2^PARAM_EXT`, ensuring the probability that any bucket exceeds the bound is
-/// less than `2^{-security_bits}`.
-/// The bound is lambda + ceil(sqrt(3 * lambda * (k + security_bits) * ln(2))).
+/// Each of `2^k` `y`s independently lands in any particular bucket with probability
+/// `PARAM_BC / 2^(k + PARAM_EXT)`, so the number of `y`s in a bucket follows the binomial
+/// distribution. Past the mean, each probability is smaller than the previous one by at least the
+/// ratio of the first two, so the tail is bounded by a geometric series, and the union bound covers
+/// all buckets. Unlike approximations like the Chernoff bound, this is exact up to floating point
+/// rounding.
 #[cfg(feature = "alloc")]
 const fn bucket_size_upper_bound(k: u8, security_bits: u8) -> usize {
-    // Lambda is the expected number of entries in a bucket, approximated as
-    // `PARAM_BC / 2^PARAM_EXT`. It is independent of `k`.
-    const LAMBDA: u64 = PARAM_BC as u64 / 2u64.pow(PARAM_EXT as u32);
-    // Approximation of ln(2) as a fraction: ln(2) ≈ LN2_NUM / LN2_DEN.
-    // This allows integer-only computation of the square root term involving ln(2).
-    const LN2_NUM: u128 = 693_147;
-    const LN2_DEN: u128 = 1_000_000;
+    let num_elements = 1_usize << k;
+    let num_values = 1_u64 << y_size_bits(k);
+    let bucket_probability = f64::from(PARAM_BC) / num_values as f64;
+    let num_buckets = num_values.div_ceil(u64::from(PARAM_BC));
 
-    // `k + security_bits` for the union bound over ~2^k intervals
-    let ks = k as u128 + security_bits as u128;
-    // Compute numerator for the expression under the square root:
-    // `3 * lambda * (k + security_bits) * LN2_NUM`
-    let num = 3u128 * LAMBDA as u128 * ks * LN2_NUM;
-    // Denominator for ln(2): `LN2_DEN`
-    let den = LN2_DEN;
+    let odds = bucket_probability / (1.0 - bucket_probability);
 
-    let ceil_div = num.div_ceil(den);
+    let mut max_tail_probability = 1.0 / num_buckets as f64;
+    let mut bit = 0;
+    while bit < security_bits {
+        max_tail_probability /= 2.0;
+        bit += 1;
+    }
 
-    // Binary search to find the smallest `x` such that `x * x * den >= num`,
-    // which computes `ceil(sqrt(num / den))` without floating-point.
-    // We use a custom binary search over `u64` range because binary search in the standard library
-    // operates on sorted slices, not directly on integer ranges for solving inequalities like this.
-    let mut low = 0u64;
-    let mut high = u64::MAX;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let left = (mid as u128) * (mid as u128);
-        if left >= ceil_div {
-            high = mid;
-        } else {
-            low = mid + 1;
+    // Probability of an empty bucket, `(1 - bucket_probability)^num_elements`
+    let mut probability = 1.0;
+    {
+        let mut base = 1.0 - bucket_probability;
+        let mut exponent = num_elements;
+        while exponent > 0 {
+            if exponent % 2 == 1 {
+                probability *= base;
+            }
+            base *= base;
+            exponent /= 2;
         }
     }
-    let add_term = low;
 
-    (LAMBDA + add_term) as usize
+    let mut bucket_size = 0;
+    loop {
+        // Probability of exactly `bucket_size + 1` elements
+        let next_probability =
+            probability * (num_elements - bucket_size) as f64 / (bucket_size + 1) as f64 * odds;
+        // Ratio between probabilities of `bucket_size + 2` and `bucket_size + 1` elements, all the
+        // following ratios are smaller
+        let ratio = (num_elements - bucket_size - 1) as f64 / (bucket_size + 2) as f64 * odds;
+        if ratio < 1.0 && next_probability / (1.0 - ratio) <= max_tail_probability {
+            return bucket_size;
+        }
+
+        probability = next_probability;
+        bucket_size += 1;
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -1267,10 +1287,12 @@ impl<const K: u8> Table<K, 1> {
     pub(super) fn create(seed: Seed) -> Self {
         // `MAX_BUCKET_SIZE` is not actively used, but is an upper-bound reference for the other
         // parameters
-        debug_assert!(
-            MAX_BUCKET_SIZE >= bucket_size_upper_bound(K, BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS),
-            "Max bucket size is not sufficiently large"
-        );
+        const {
+            assert!(
+                MAX_BUCKET_SIZE >= TABLE_1_BUCKET_SIZE_UPPER_BOUND::<K>,
+                "Max bucket size is not sufficiently large"
+            );
+        }
 
         let partial_ys = partial_ys::<K>(seed);
 
@@ -1291,10 +1313,12 @@ impl<const K: u8> Table<K, 1> {
     pub(super) fn create_parallel(seed: Seed) -> Self {
         // `MAX_BUCKET_SIZE` is not actively used, but is an upper-bound reference for the other
         // parameters
-        debug_assert!(
-            MAX_BUCKET_SIZE >= bucket_size_upper_bound(K, BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS),
-            "Max bucket size is not sufficiently large"
-        );
+        const {
+            assert!(
+                MAX_BUCKET_SIZE >= TABLE_1_BUCKET_SIZE_UPPER_BOUND::<K>,
+                "Max bucket size is not sufficiently large"
+            );
+        }
 
         let partial_ys = partial_ys::<K>(seed);
 
