@@ -525,9 +525,19 @@ unsafe fn find_matches_in_buckets<'a>(
 }
 
 /// Simplified version of [`find_matches_in_buckets`] for verification purposes.
+///
+/// Table construction only ever matches `y`s from adjacent buckets, so the right `y` must be in the
+/// bucket that immediately follows the left one. Without this check, proofs whose halves are
+/// identical (like the same `x` repeated) would pass verification whenever `r` happens to match.
 pub(super) fn has_match(left_y: Y, right_y: Y) -> bool {
+    let left_bucket_index = u32::from(left_y) / u32::from(PARAM_BC);
+    let right_bucket_index = u32::from(right_y) / u32::from(PARAM_BC);
+    if right_bucket_index.checked_sub(left_bucket_index) != Some(1) {
+        return false;
+    }
+
     let right_r = u32::from(right_y) % u32::from(PARAM_BC);
-    let parity = (u32::from(left_y) / u32::from(PARAM_BC)) % 2;
+    let parity = left_bucket_index % 2;
     let left_r = u32::from(left_y) % u32::from(PARAM_BC);
 
     let r_targets = array::from_fn::<_, const { PARAM_M as usize }, _>(|i| {
