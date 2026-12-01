@@ -76,6 +76,13 @@ pub struct FindMatchesShared {
 //  https://github.com/Rust-GPU/rust-gpu/discussions/301
 /// Returns the number of matches found.
 ///
+/// The first [`REDUCED_MATCHES_COUNT`] matches in sorted order are the same as the CPU
+/// implementation would produce. Matches are collected in an arbitrary order and only those that
+/// fit into `matches` are kept, then sorted. In the rare case when there are more matches than fit,
+/// the [`REDUCED_MATCHES_COUNT`]th smallest key among the kept matches is an upper bound for that
+/// of all matches, so matching is repeated with matches above that key skipped, until everything
+/// fits. Keys are unique, so the bound decreases with every repetition and the loop always ends.
+///
 /// # Safety
 /// Must be called from [`WORKGROUP_SIZE`] threads with `local_invocation_id` corresponding to the
 /// thread index. All buckets must contain valid positions.
@@ -126,75 +133,108 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
     // the square is computed here rather than for each `r` separately
     let m = local_invocation_id % u32::from(PARAM_M);
     let left_target = LeftTarget::new(parity, m);
-    // TODO: More idiomatic version currently doesn't compile:
-    //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
-    for chunk_index in 0..REDUCED_BUCKET_SIZE / CHUNK_SIZE {
-        // First `PARAM_M` invocations in a workgroup process the first chunk index, next
-        // `PARAM_M` process the second chunk index and so on, with each chunk index corresponding
-        // to `PARAM_M` `r_target` values
-        let index_within_chunk = local_invocation_id as usize / PARAM_M as usize;
-        let bucket_offset = chunk_index * CHUNK_SIZE + index_within_chunk;
-        let PositionR { position, r } = left_bucket[bucket_offset];
-        let left_r = r.get();
+    // First `PARAM_M` invocations in a workgroup process the first chunk index, next `PARAM_M`
+    // process the second chunk index and so on, with each chunk index corresponding to `PARAM_M`
+    // `r_target` values
+    let index_within_chunk = local_invocation_id as usize / PARAM_M as usize;
+    // Matches with a larger key are skipped, nothing is skipped until there is an overflow
+    let mut max_key = Match::SENTINEL.cmp_key();
 
-        // TODO: Wouldn't it make more sense to check the size here instead of sentinel?
-        // Check if reached the end of the bucket
-        let (m, local_matches_count) = if position == Position::SENTINEL {
-            (Match::SENTINEL, 0)
-        } else {
-            let r_target = left_target.calculate(left_r);
+    let matches_count = loop {
+        // TODO: More idiomatic version currently doesn't compile:
+        //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
+        for chunk_index in 0..REDUCED_BUCKET_SIZE / CHUNK_SIZE {
+            let bucket_offset = chunk_index * CHUNK_SIZE + index_within_chunk;
+            let PositionR { position, r } = left_bucket[bucket_offset];
+            let left_r = r.get();
 
-            // SAFETY: Right targets are guaranteed to be within `0..PARAM_BC` range
-            let local_matches_count = rmap.num_r_items(unsafe { R::new(r_target) });
-
-            let m = if local_matches_count == 0 {
-                Match::SENTINEL
+            // TODO: Wouldn't it make more sense to check the size here instead of sentinel?
+            // Check if reached the end of the bucket
+            let (m, local_matches_count) = if position == Position::SENTINEL {
+                (Match::SENTINEL, 0)
             } else {
-                // SAFETY: `bucket_offset` is guaranteed to be within `0..MAX_BUCKET_SIZE` range,
-                // `m` is guaranteed to be within `0..PARAM_M` range, `r_target` is guaranteed to be
-                // within `0..PARAM_BC` range
+                let r_target = left_target.calculate(left_r);
 
-                unsafe { Match::new(bucket_offset as u32, m, r_target) }
+                // SAFETY: Right targets are guaranteed to be within `0..PARAM_BC` range
+                let local_matches_count = rmap.num_r_items(unsafe { R::new(r_target) });
+
+                let m = if local_matches_count == 0 {
+                    Match::SENTINEL
+                } else {
+                    // SAFETY: `bucket_offset` is guaranteed to be within `0..MAX_BUCKET_SIZE`
+                    // range, `m` is guaranteed to be within `0..PARAM_M` range, `r_target` is
+                    // guaranteed to be within `0..PARAM_BC` range
+                    unsafe { Match::new(bucket_offset as u32, m, r_target) }
+                };
+
+                (m, local_matches_count)
             };
 
-            (m, local_matches_count)
-        };
-
-        if local_matches_count >= 1 {
-            // SAFETY: TODO: Probably should not be unsafe to begin with:
-            //  https://github.com/Rust-GPU/rust-gpu/pull/394#issuecomment-3316594485
-            let local_matches_offset = unsafe {
-                atomic_i_add::<_, { Scope::Workgroup }, const { Semantics::NONE }>(
-                    matches_counter,
-                    local_matches_count,
-                )
+            // The second match has the next key, so it can only be skipped together with the
+            // first one or on its own
+            let local_matches_count = if local_matches_count == 0 || m.cmp_key() > max_key {
+                0
+            } else if local_matches_count == 2 && m.with_second_position().cmp_key() > max_key {
+                1
+            } else {
+                local_matches_count
             };
-            matches[local_matches_offset as usize].write(m);
 
-            if local_matches_count == 2 {
-                matches[local_matches_offset as usize + 1].write(m.with_second_position());
+            if local_matches_count >= 1 {
+                // SAFETY: TODO: Probably should not be unsafe to begin with:
+                //  https://github.com/Rust-GPU/rust-gpu/pull/394#issuecomment-3316594485
+                let local_matches_offset = unsafe {
+                    atomic_i_add::<_, { Scope::Workgroup }, const { Semantics::NONE }>(
+                        matches_counter,
+                        local_matches_count,
+                    )
+                } as usize;
+
+                // Matches that don't fit are dropped, which is handled after sorting
+                if local_matches_offset < MAX_BUCKET_SIZE {
+                    matches[local_matches_offset].write(m);
+                }
+                if local_matches_count == 2 && local_matches_offset + 1 < MAX_BUCKET_SIZE {
+                    matches[local_matches_offset + 1].write(m.with_second_position());
+                }
             }
         }
-    }
 
-    workgroup_memory_barrier_with_group_sync();
+        workgroup_memory_barrier_with_group_sync();
 
-    let matches_counter = *matches_counter;
+        let matches_count = *matches_counter;
 
-    for index in ((matches_counter + local_invocation_id) as usize..MAX_BUCKET_SIZE)
-        .step_by(WORKGROUP_SIZE as usize)
-    {
-        matches[index].write(Match::SENTINEL);
-    }
+        for index in ((matches_count + local_invocation_id) as usize..MAX_BUCKET_SIZE)
+            .step_by(WORKGROUP_SIZE as usize)
+        {
+            matches[index].write(Match::SENTINEL);
+        }
 
-    workgroup_memory_barrier_with_group_sync();
+        workgroup_memory_barrier_with_group_sync();
 
-    sort_shared_bucket(local_invocation_id, matches, |a, b| {
-        // SAFETY: Initialized above
-        unsafe { a.assume_init() }.cmp_key() <= unsafe { b.assume_init() }.cmp_key()
-    });
+        sort_shared_bucket(local_invocation_id, matches, |a, b| {
+            // SAFETY: Initialized above
+            unsafe { a.assume_init() }.cmp_key() <= unsafe { b.assume_init() }.cmp_key()
+        });
 
-    matches_counter.min(REDUCED_MATCHES_COUNT as u32)
+        if matches_count as usize <= MAX_BUCKET_SIZE {
+            break matches_count;
+        }
+
+        // SAFETY: All matches are initialized when there was an overflow
+        max_key = unsafe { matches[REDUCED_MATCHES_COUNT - 1].assume_init() }.cmp_key();
+
+        // Make sure all invocations have read the counter and the key before starting over
+        workgroup_memory_barrier_with_group_sync();
+
+        if local_invocation_id == 0 {
+            *matches_counter = 0;
+        }
+
+        workgroup_memory_barrier_with_group_sync();
+    };
+
+    matches_count.min(REDUCED_MATCHES_COUNT as u32)
 }
 
 /// # Safety
