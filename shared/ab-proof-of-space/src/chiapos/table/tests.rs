@@ -2,25 +2,35 @@
 //! https://github.com/Chia-Network/chiapos/blob/a2049c5367fe60930533a995f7ffded538f04dc4/tests/test.cpp
 
 use crate::chiapos::Seed;
-use crate::chiapos::constants::{NUM_TABLES, PARAM_B, PARAM_BC, PARAM_C, PARAM_EXT};
+#[cfg(feature = "alloc")]
+use crate::chiapos::constants::{NUM_TABLES, PARAM_M};
+use crate::chiapos::constants::{PARAM_B, PARAM_BC, PARAM_C, PARAM_EXT};
 #[cfg(feature = "alloc")]
 use crate::chiapos::table::types::Position;
 use crate::chiapos::table::types::{Metadata, X, Y};
+#[cfg(feature = "alloc")]
 use crate::chiapos::table::{
-    BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS, REDUCED_BUCKET_SIZE, REDUCED_MATCHES_COUNT,
+    NUM_BUCKETS, REDUCED_BUCKET_SIZE, REDUCED_MATCHES_COUNT, Table, bucket_size_upper_bound,
+    find_matches_in_buckets,
+};
+use crate::chiapos::table::{
     TABLE_1_YS_BATCH_SIMD, compute_f1, compute_f1_simd, compute_fn, compute_fn_simd, has_match,
 };
 #[cfg(feature = "alloc")]
-use crate::chiapos::table::{Table, bucket_size_upper_bound, find_matches_in_buckets};
-#[cfg(feature = "alloc")]
 use alloc::collections::BTreeMap;
 #[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use core::f64::consts::{LN_2, PI, SQRT_2};
+#[cfg(feature = "alloc")]
+use core::f64::consts::SQRT_2;
 #[cfg(feature = "alloc")]
 use core::mem::MaybeUninit;
 use core::simd::prelude::*;
+#[cfg(feature = "alloc")]
 use subspace_core_primitives::pieces::Record;
+#[cfg(feature = "alloc")]
+use subspace_core_primitives::pos::PosProof;
 
 /// Chia does this for some reason 🤷
 fn to_chia_seed(seed: &Seed) -> Seed {
@@ -367,91 +377,133 @@ fn test_bucket_size_upper_bound() {
     }
 }
 
+/// Estimates how rarely fewer s-buckets have a proof than there are record chunks, in which case
+/// placeholder proofs are used, and checks that it stays rare with the current
+/// [`REDUCED_BUCKET_SIZE`] and [`REDUCED_MATCHES_COUNT`].
+///
+/// Each table has about `2^K` entries in expectation, but the expected number of matches between
+/// two buckets is proportional to the product of their sizes, so relative to `2^K` the size of the
+/// next table is roughly the square of the size of the current one. Any shortfall, whether from
+/// truncation or by chance, therefore roughly doubles with every table.
+///
+/// The expected sizes are computed table by table, with bucket sizes and numbers of matches
+/// following the Poisson distribution and truncated like the real implementation does. On top of
+/// that, the size of each table deviates from its expected value by about the square root of the
+/// size, which is doubled by every following table. Entries of the last table are distributed over
+/// s-buckets uniformly, so with `x` entries per s-bucket on average, the expected fraction of
+/// s-buckets with a proof is `1 - e^-x`.
+///
+/// For `K = 20` this estimates the last table to be about 0.889 of `2^K` with a standard deviation
+/// of the logarithm of about 0.037, and too few proofs about once in `2^37` seeds. Measured on
+/// about 2000 seeds, the size of the last table was 0.886 of `2^K` with a standard deviation of the
+/// logarithm of 0.033 (some of the deviation is absorbed by truncation), which corresponds to about
+/// once in `2^44` seeds, so the estimate is conservative. Neither gets anywhere close to `2^-128`,
+/// not even without truncation, which is why missing proofs are handled explicitly.
+#[cfg(feature = "alloc")]
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_proofs_lower_bound() {
-    /// Calculates a probabilistic lower bound on the number of challenges (out of
-    /// [`Record::NUM_S_BUCKETS`]) that will have at least one proof found, accounting for
-    /// truncations in matches and bucket sizes.
-    ///
-    /// This is based on modeling the entry propagation rate over 6 steps (for 7 tables), assuming
-    /// normal-distributed matches and bucket sizes with mean `lambda = PARAM_BC / 2^PARAM_EXT`.
-    /// A variance factor is applied to account for higher variance observed in practice for small
-    /// `k` due to clustering/non-uniformity.
-    ///
-    /// The bound ensures the probability that the actual number is below it is less than
-    /// `2^{-security_bits}`, using Chernoff on the lower tail of the binomial distribution for
-    /// non-empty challenge buckets.
-    /// Uses floating-point for precision in tail loss calculation (exact normal formula for
-    /// truncation rate with Abramowitz and Stegun erf approximation).
-    fn proofs_lower_bound(
-        security_bits: u8,
-        reduced_matches_count: usize,
-        reduced_bucket_size: usize,
-    ) -> u64 {
-        // Empirical variance factor to match observed higher variance/clustering for small `k`
-        const V_FACTOR: f64 = 9.0;
+    /// Approximate `log2` of the probability of too few proofs below which the test fails
+    const MIN_FAILURE_BITS: f64 = 36.0;
 
-        // Lambda is the expected number per bucket/pair, independent of `k`.
-        let lambda = f64::from(PARAM_BC) / f64::from(2u32.pow(u32::from(PARAM_EXT)));
-
-        // Rate for match truncation
-        let match_truncation_rate =
-            normal_rate_approx(lambda, reduced_matches_count as f64, V_FACTOR);
-        // Rate for bucket truncation
-        let bucket_truncation_rate =
-            normal_rate_approx(lambda, reduced_bucket_size as f64, V_FACTOR);
-
-        let step_rate = match_truncation_rate * bucket_truncation_rate;
-        let overall_rate = step_rate.powi(i32::from(NUM_TABLES - 1));
-        // Final lambda for each challenge (density after losses)
-        let final_lambda_per_challenge = overall_rate;
-
-        let num_challenges = Record::NUM_S_BUCKETS as f64;
-        let prob_non_empty = 1.0 - (-final_lambda_per_challenge).exp();
-        let expected_non_empty_count = num_challenges * prob_non_empty;
-
-        // Chernoff lower tail: solve for delta where exp(-mu * delta^2 / 2) < 2^{-security_bits}
-        let chernoff_inner = 2.0 * f64::from(security_bits) * LN_2 / expected_non_empty_count;
-        let relative_deviation = chernoff_inner.sqrt();
-        let lower_bound = expected_non_empty_count * (1.0 - relative_deviation);
-
-        (lower_bound as i64).cast_unsigned()
+    /// `E[min(M, cap)]` for `M` following the Poisson distribution with `mean`
+    fn poisson_truncated_mean(mean: f64, cap: usize) -> f64 {
+        let mut probability = (-mean).exp();
+        let mut probability_above = 1.0 - probability;
+        let mut truncated_mean = 0.0;
+        for value in 1..=cap {
+            truncated_mean += probability_above;
+            probability *= mean / value as f64;
+            probability_above -= probability;
+        }
+        truncated_mean
     }
 
-    /// Propagation rate for a truncation cap using the exact normal tail loss formula.
-    /// Returns the fraction of entries retained after truncating at the cap, assuming a normal
-    /// distribution.
-    fn normal_rate_approx(mean: f64, cap: f64, variance_factor: f64) -> f64 {
-        if cap >= mean + 10.0 * (variance_factor * mean).sqrt() {
-            // Negligible loss for caps far above mean
-            1.0
-        } else if cap <= 0.0 {
-            0.0
-        } else {
-            let sigma = (variance_factor * mean).sqrt();
-            let z_score = (cap - mean) / sigma;
-            if z_score <= -10.0 {
-                // Cap far below mean: simple ratio
-                cap / mean
-            } else {
-                let tail_prob = (z_score / SQRT_2).erfc() / 2.0;
-                let density_at_z = (1.0 / (2.0 * PI).sqrt()) * (-z_score * z_score / 2.0).exp();
-                let tail_loss = ((mean - cap) * tail_prob + sigma * density_at_z).max(0.0);
-                1.0 - tail_loss / mean
+    /// Poisson probabilities with `mean` for all values that are not negligible
+    fn poisson_probabilities(mean: f64) -> Vec<(usize, f64)> {
+        let mut probability = (-mean).exp();
+        let mut probabilities = Vec::new();
+        for value in 0.. {
+            if probability > 1e-15 {
+                probabilities.push((value, probability));
+            } else if value as f64 > mean {
+                break;
+            }
+            probability *= mean / (value + 1) as f64;
+        }
+        probabilities
+    }
+
+    const K: u8 = PosProof::K;
+    let num_buckets = NUM_BUCKETS::<K>;
+    // Expected number of entries in a full bucket of a table with `2^K` entries
+    let full_bucket_mean = f64::from(PARAM_BC) / f64::from(1_u32 << PARAM_EXT);
+    // The last bucket covers only a part of the range of `y` values
+    let last_bucket_fraction = ((1_u64 << (K + PARAM_EXT))
+        - (num_buckets as u64 - 1) * u64::from(PARAM_BC)) as f64
+        / f64::from(PARAM_BC);
+    // Probability of an entry from the left bucket matching a particular entry from the right one
+    let match_probability = f64::from(PARAM_M) / f64::from(PARAM_BC);
+
+    // Sizes of tables relative to `2^K`, the first table has exactly `2^K` entries
+    let mut table_sizes = vec![1.0_f64];
+    for _ in 1..NUM_TABLES {
+        let bucket_mean = full_bucket_mean * table_sizes.last().unwrap();
+        let bucket_sizes = poisson_probabilities(bucket_mean)
+            .into_iter()
+            .map(|(size, probability)| (size.min(REDUCED_BUCKET_SIZE), probability))
+            .collect::<Vec<_>>();
+
+        let mut pair_matches_mean = 0.0;
+        for &(left_size, left_probability) in &bucket_sizes {
+            for &(right_size, right_probability) in &bucket_sizes {
+                let matches_mean = (left_size * right_size) as f64 * match_probability;
+                pair_matches_mean += left_probability
+                    * right_probability
+                    * poisson_truncated_mean(matches_mean, REDUCED_MATCHES_COUNT);
             }
         }
+        let left_size_mean = bucket_sizes
+            .iter()
+            .map(|&(size, probability)| size as f64 * probability)
+            .sum::<f64>();
+        // The last pair has a partial right bucket, which is too small to be truncated
+        let last_pair_matches_mean =
+            left_size_mean * bucket_mean * last_bucket_fraction * match_probability;
+
+        let next_table_size = (num_buckets - 2) as f64 * pair_matches_mean + last_pair_matches_mean;
+        table_sizes.push(next_table_size / f64::from(1_u32 << K));
+    }
+    let last_table_size = *table_sizes.last().unwrap();
+
+    // Each table deviates from its expected size by about the square root of the size, which is
+    // doubled by every following table
+    let mut log_variance = table_sizes
+        .iter()
+        .skip(1)
+        .rev()
+        .zip((0..).map(|power| 4.0_f64.powi(power)))
+        .map(|(&table_size, factor)| factor / (table_size * f64::from(1_u32 << K)))
+        .sum::<f64>();
+
+    let num_s_buckets = Record::NUM_S_BUCKETS as f64;
+    // Fewer proofs than this is a failure
+    let min_last_table_size = -(1.0 - Record::NUM_CHUNKS as f64 / num_s_buckets).ln();
+    // The number of s-buckets with a proof varies on its own too, which is converted to the
+    // deviation of the logarithm of the size of the last table that has the same effect
+    {
+        let empty_fraction = (-min_last_table_size).exp();
+        let variance = num_s_buckets * empty_fraction * (1.0 - empty_fraction);
+        let sensitivity = num_s_buckets * min_last_table_size * empty_fraction;
+        log_variance += variance / (sensitivity * sensitivity);
     }
 
-    // Ensure there are enough proofs found with overwhelming probability even for truncated
-    // bucket size and number of matches.
-    // TODO: LLM generated lower bound calculation formula, it may not be 100% correct, needs
-    //  improvements.
+    let deviations = (last_table_size.ln() - min_last_table_size.ln()) / log_variance.sqrt();
+    let failure_bits = -(0.5 * (deviations / SQRT_2).erfc()).log2();
+
     assert!(
-        proofs_lower_bound(
-            BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS,
-            REDUCED_MATCHES_COUNT,
-            REDUCED_BUCKET_SIZE
-        ) >= Record::NUM_CHUNKS as u64
+        failure_bits >= MIN_FAILURE_BITS,
+        "Too few proofs about once in 2^{failure_bits} seeds, table sizes {table_sizes:?}"
     );
 }
 

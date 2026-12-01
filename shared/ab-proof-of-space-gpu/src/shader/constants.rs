@@ -23,15 +23,13 @@ pub const MAX_BUCKET_SIZE: usize = 512;
 pub(super) const BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS: u8 = 128;
 /// Reducing bucket size for better performance.
 ///
-/// The number should be sufficient to produce enough proofs for sector encoding with high
-/// probability.
-// TODO: Statistical analysis if possible, confirming there will be enough proofs
+/// Must be the same as on CPU. Smaller values make it more likely that fewer s-buckets have a
+/// proof than there are record chunks, in which case the rest of the record is stored unencoded.
 pub(super) const REDUCED_BUCKET_SIZE: usize = 272;
 /// Reducing matches count for better performance.
 ///
-/// The number should be sufficient to produce enough proofs for sector encoding with high
-/// probability.
-// TODO: Statistical analysis if possible, confirming there will be enough proofs
+/// Must be the same as on CPU. Smaller values make it more likely that fewer s-buckets have a
+/// proof than there are record chunks, in which case the rest of the record is stored unencoded.
 pub const REDUCED_MATCHES_COUNT: usize = 288;
 /// PRNG extension parameter to avoid collisions
 pub(super) const PARAM_EXT: u8 = 6;

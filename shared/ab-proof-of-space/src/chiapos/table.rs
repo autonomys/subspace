@@ -53,17 +53,19 @@ const COMPUTE_FN_SIMD_FACTOR: usize = 16;
 /// Not used on CPU, where buckets are truncated to [`REDUCED_BUCKET_SIZE`] instead, but other
 /// parameters are derived from it.
 const MAX_BUCKET_SIZE: usize = 512;
-#[cfg(any(feature = "alloc", test))]
+#[cfg(feature = "alloc")]
 const BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS: u8 = 128;
 /// Reducing bucket size for better performance.
 ///
-/// The number should be sufficient to produce enough proofs for sector encoding with high
-/// probability.
+/// Smaller values make it more likely that fewer s-buckets have a proof than there are record
+/// chunks, in which case [`Proofs::PLACEHOLDER_PROOF`](crate::chiapos::Proofs::PLACEHOLDER_PROOF)
+/// is used, which `test_proofs_lower_bound` estimates.
 const REDUCED_BUCKET_SIZE: usize = 272;
 /// Reducing matches count for better performance.
 ///
-/// The number should be sufficient to produce enough proofs for sector encoding with high
-/// probability.
+/// Smaller values make it more likely that fewer s-buckets have a proof than there are record
+/// chunks, in which case [`Proofs::PLACEHOLDER_PROOF`](crate::chiapos::Proofs::PLACEHOLDER_PROOF)
+/// is used, which `test_proofs_lower_bound` estimates.
 const REDUCED_MATCHES_COUNT: usize = 288;
 #[cfg(feature = "parallel")]
 const CACHE_LINE_SIZE: usize = 64;
