@@ -6,6 +6,7 @@
 #![cfg_attr(target_arch = "spirv", no_std)]
 #![cfg_attr(not(target_arch = "spirv"), feature(macroless_generic_const_args))]
 #![feature(
+    const_block_items,
     funnel_shifts,
     generic_const_args,
     generic_const_items,
@@ -46,6 +47,6 @@ pub use wgpu::{Backend, DeviceType};
 
 // TODO: Remove gate after https://github.com/Rust-GPU/rust-gpu/pull/249
 #[cfg(not(target_arch = "spirv"))]
-const _: () = {
+const {
     assert!(PosProof::K >= 15 && PosProof::K <= 24);
-};
+}

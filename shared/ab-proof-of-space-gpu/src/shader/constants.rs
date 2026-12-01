@@ -2,16 +2,16 @@
 //  https://github.com/Rust-GPU/rust-gpu/pull/249 is merged
 pub(super) const K: u8 = 20;
 #[cfg(not(target_arch = "spirv"))]
-const _: () = {
+const {
     assert!(K == subspace_core_primitives::pos::PosProof::K);
-};
+}
 // TODO: Replace this constant with usage of `Record::NUM_S_BUCKETS` after
 //  https://github.com/Rust-GPU/rust-gpu/pull/249 is merged
 pub const NUM_S_BUCKETS: usize = 2usize.pow(16);
 #[cfg(not(target_arch = "spirv"))]
-const _: () = {
+const {
     assert!(NUM_S_BUCKETS == subspace_core_primitives::pieces::Record::NUM_S_BUCKETS);
-};
+}
 pub const MAX_BUCKET_SIZE: usize = 512;
 /// Reducing bucket size for better performance.
 ///

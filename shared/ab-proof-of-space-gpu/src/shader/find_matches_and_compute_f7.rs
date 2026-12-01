@@ -27,9 +27,9 @@ const PARENT_TABLE_NUMBER: u8 = 6;
 /// Bits of a table-7 entry's `first_k_bits` that sit below the s-bucket index
 const LOW_BITS: u32 = K as u32 - NUM_S_BUCKETS.ilog2();
 
-const _: () = {
+const {
     assert!(crate::shader::find_matches_in_buckets::WORKGROUP_SIZE == WORKGROUP_SIZE);
-};
+}
 
 const PROOFS_BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS: u8 = 128;
 /// Upper-bound estimation of the number of matched elements per s-bucket

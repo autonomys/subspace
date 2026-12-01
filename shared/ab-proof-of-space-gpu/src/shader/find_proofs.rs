@@ -58,9 +58,9 @@ pub struct ProofsHost {
 }
 
 #[cfg(not(target_arch = "spirv"))]
-const _: () = {
+const {
     assert!(size_of::<Proofs>() == size_of::<ProofsHost>());
-};
+}
 
 // TODO: Optimize this for various cases like when all buckets fit into subgroup size, when subgroup
 //  size is large enough to process multiple buckets at once (especially since buckets often are
