@@ -61,6 +61,10 @@ impl Table for ChiaV2Table {
     fn find_proof(&self, challenge_index: u32) -> Option<PosProof> {
         self.proofs
             .for_s_bucket(SBucket::from(challenge_index as u16))
+            // A placeholder is used when there are not enough proofs, but it is not a valid proof,
+            // such s-buckets are treated as not having a proof, which is how the GPU plotter
+            // treats them too
+            .filter(|proof| *proof != Proofs::<K>::PLACEHOLDER_PROOF)
             .map(PosProof::from)
     }
 

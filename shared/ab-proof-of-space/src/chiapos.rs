@@ -51,7 +51,8 @@ pub struct Proofs<const K: u8> {
     /// of a proof for corresponding s-bucket, so that the whole array of bytes can be thought as a
     /// large set of bits.
     ///
-    /// There will be at most [`Record::NUM_CHUNKS`] proofs produced/bits set to `1`.
+    /// There are always exactly [`Record::NUM_CHUNKS`] proofs produced/bits set to `1`, some of
+    /// which may be [`Proofs::PLACEHOLDER_PROOF`].
     pub mut(self) found_proofs: [u8; Record::NUM_S_BUCKETS / u8::BITS as usize],
     /// [`Record::NUM_CHUNKS`] proofs, corresponding to set bits of `found_proofs`.
     pub mut(self) proofs: [[u8; PROOF_SIZE::<K>]; const { Record::NUM_CHUNKS }],
@@ -81,6 +82,14 @@ impl From<Box<Proofs<const { PosProof::K }>>> for Box<PosProofs> {
 
 #[cfg(feature = "alloc")]
 impl<const K: u8> Proofs<K> {
+    /// Proof for s-buckets that are marked as having a proof without actually having one.
+    ///
+    /// There are always exactly [`Record::NUM_CHUNKS`] proofs, but very rarely fewer s-buckets have
+    /// a proof (roughly once in `2^40` seeds for `K = 20`). Then the first s-buckets without a
+    /// proof are marked as having this all-zero one instead. It can be used for encoding like any
+    /// other proof, but it is not a valid proof.
+    pub const PLACEHOLDER_PROOF: [u8; PROOF_SIZE::<K>] = [0; PROOF_SIZE::<K>];
+
     /// Get proof for specified s-bucket (if exists).
     ///
     /// Note that this is not the most efficient API possible, so prefer using the `proofs` field
@@ -162,6 +171,22 @@ fn expand_positions<const N: usize>(
     positions.map(expand).flatten()
 }
 
+/// Number of s-buckets without a target in the last table that get [`Proofs::PLACEHOLDER_PROOF`],
+/// such that there are exactly [`Record::NUM_CHUNKS`] proofs in total
+#[cfg(feature = "alloc")]
+#[inline(always)]
+#[cfg_attr(feature = "no-panic", no_panic::no_panic)]
+fn num_placeholder_proofs(
+    table_6_proof_targets: &[[Position; 2]; const { Record::NUM_S_BUCKETS }],
+) -> usize {
+    let num_targets = table_6_proof_targets
+        .iter()
+        .filter(|&table_6_proof_targets| table_6_proof_targets != &[Position::ZERO; 2])
+        .count();
+
+    Record::NUM_CHUNKS.saturating_sub(num_targets)
+}
+
 /// Collection of Chia tables
 #[derive(Debug)]
 pub struct Tables<const K: u8>
@@ -237,11 +262,14 @@ where
             &mut proofs,
         );
 
-        // SAFETY: Fully and correctly initialized above
+        // SAFETY: `Proofs::split_uninit()` initialized `found_proofs`, and
+        // `Self::find_proofs_internal()` wrote all `Record::NUM_CHUNKS` proofs
         unsafe { proofs.assume_init() }
     }
 
-    /// Find a proof for each s-bucket that has a target in the last table
+    /// Find a proof for each s-bucket that has a target in the last table, using
+    /// [`Proofs::PLACEHOLDER_PROOF`] where necessary to always write exactly [`Record::NUM_CHUNKS`]
+    /// proofs
     // TODO: Rewrite this more efficiently
     #[cfg(feature = "alloc")]
     #[cfg_attr(feature = "no-panic", no_panic::no_panic)]
@@ -256,6 +284,7 @@ where
     ) {
         let (found_proofs, proofs) = Proofs::<K>::split_uninit(proofs);
 
+        let mut num_placeholder_proofs = num_placeholder_proofs(table_6_proof_targets);
         let mut num_found_proofs = 0_usize;
         'outer: for (table_6_proof_targets, found_proofs) in table_6_proof_targets
             .as_chunks::<{ u8::BITS as usize }>()
@@ -264,34 +293,39 @@ where
             .zip(found_proofs)
         {
             for (proof_offset, table_6_proof_targets) in table_6_proof_targets.iter().enumerate() {
-                if table_6_proof_targets != &[Position::ZERO; 2] {
-                    let proof = Self::find_proof_raw_internal(
+                let proof = if table_6_proof_targets != &[Position::ZERO; 2] {
+                    Self::find_proof_raw_internal(
                         table_2,
                         table_3,
                         table_4,
                         table_5,
                         table_6,
                         *table_6_proof_targets,
-                    );
+                    )
+                } else if let Some(remaining) = num_placeholder_proofs.checked_sub(1) {
+                    num_placeholder_proofs = remaining;
+                    Proofs::<K>::PLACEHOLDER_PROOF
+                } else {
+                    continue;
+                };
 
-                    *found_proofs |= 1 << proof_offset;
+                *found_proofs |= 1 << proof_offset;
 
-                    // TODO: Remove once https://github.com/rust-lang/rust/issues/162834 is resolved
-                    // SAFETY: The loop is stopped as soon as `Record::NUM_CHUNKS` proofs are found
-                    unsafe {
-                        hint::assert_unchecked(num_found_proofs < Record::NUM_CHUNKS);
-                    }
-                    proofs[num_found_proofs].write(proof);
-                    num_found_proofs += 1;
+                // TODO: Remove once https://github.com/rust-lang/rust/issues/162834 is resolved
+                // SAFETY: The loop is stopped as soon as `Record::NUM_CHUNKS` proofs are found
+                unsafe {
+                    hint::assert_unchecked(num_found_proofs < Record::NUM_CHUNKS);
+                }
+                proofs[num_found_proofs].write(proof);
+                num_found_proofs += 1;
 
-                    if num_found_proofs == Record::NUM_CHUNKS {
-                        break 'outer;
-                    }
+                if num_found_proofs == Record::NUM_CHUNKS {
+                    break 'outer;
                 }
             }
         }
 
-        // It is statically known to be the case, and there is a test that checks the lower bound
+        // Targets and placeholders add up to at least `Record::NUM_CHUNKS`
         debug_assert_eq!(num_found_proofs, Record::NUM_CHUNKS);
     }
 
@@ -346,27 +380,35 @@ where
 
             // Work items here are large enough that `rayon::broadcast()` with manual batching (as
             // used elsewhere in this crate) measures the same, so the safe version is used
-            proofs[..targets.len()]
+            proofs
                 .par_iter_mut()
                 .zip(targets)
                 .for_each(|(proof, &table_6_proof_targets)| {
-                    proof.write(Self::find_proof_raw_internal(
-                        &table_2,
-                        &table_3,
-                        &table_4,
-                        &table_5,
-                        &table_6,
-                        table_6_proof_targets,
-                    ));
+                    proof.write(if table_6_proof_targets == [Position::ZERO; 2] {
+                        Proofs::<K>::PLACEHOLDER_PROOF
+                    } else {
+                        Self::find_proof_raw_internal(
+                            &table_2,
+                            &table_3,
+                            &table_4,
+                            &table_5,
+                            &table_6,
+                            table_6_proof_targets,
+                        )
+                    });
                 });
         }
 
-        // SAFETY: Fully and correctly initialized
+        // SAFETY: `Proofs::split_uninit()` initialized `found_proofs`, and a proof was written for
+        // each of `Record::NUM_CHUNKS` collected targets
         unsafe { proofs.assume_init() }
     }
 
     /// Collect targets in the last table for s-buckets that have a proof, which is the cheap
-    /// sequential part of [`Self::create_proofs_parallel()`]
+    /// sequential part of [`Self::create_proofs_parallel()`].
+    ///
+    /// Exactly [`Record::NUM_CHUNKS`] targets are collected, s-buckets that get
+    /// [`Proofs::PLACEHOLDER_PROOF`] have `[Position::ZERO; 2]` as the target.
     #[cfg(feature = "parallel")]
     #[cfg_attr(feature = "no-panic", no_panic::no_panic)]
     fn collect_proof_targets<'a>(
@@ -374,6 +416,7 @@ where
         found_proofs: &mut [u8; Record::NUM_S_BUCKETS / u8::BITS as usize],
         targets: &'a mut [MaybeUninit<[Position; 2]>; const { Record::NUM_CHUNKS }],
     ) -> &'a [[Position; 2]] {
+        let mut num_placeholder_proofs = num_placeholder_proofs(table_6_proof_targets);
         let mut num_found_proofs = 0_usize;
 
         'outer: for (table_6_proof_targets, found_proofs) in table_6_proof_targets
@@ -383,33 +426,35 @@ where
             .zip(found_proofs)
         {
             for (proof_offset, table_6_proof_targets) in table_6_proof_targets.iter().enumerate() {
-                if table_6_proof_targets != &[Position::ZERO; 2] {
-                    *found_proofs |= 1 << proof_offset;
+                if table_6_proof_targets == &[Position::ZERO; 2] {
+                    let Some(remaining) = num_placeholder_proofs.checked_sub(1) else {
+                        continue;
+                    };
+                    num_placeholder_proofs = remaining;
+                }
 
-                    // TODO: Remove once https://github.com/rust-lang/rust/issues/162834 is resolved
-                    // SAFETY: The loop is stopped as soon as `Record::NUM_CHUNKS` targets are
-                    // collected
-                    unsafe {
-                        hint::assert_unchecked(num_found_proofs < Record::NUM_CHUNKS);
-                    }
-                    targets[num_found_proofs].write(*table_6_proof_targets);
-                    num_found_proofs += 1;
+                *found_proofs |= 1 << proof_offset;
 
-                    if num_found_proofs == Record::NUM_CHUNKS {
-                        break 'outer;
-                    }
+                // TODO: Remove once https://github.com/rust-lang/rust/issues/162834 is resolved
+                // SAFETY: The loop is stopped as soon as `Record::NUM_CHUNKS` targets are collected
+                unsafe {
+                    hint::assert_unchecked(num_found_proofs < Record::NUM_CHUNKS);
+                }
+                targets[num_found_proofs].write(*table_6_proof_targets);
+                num_found_proofs += 1;
+
+                if num_found_proofs == Record::NUM_CHUNKS {
+                    break 'outer;
                 }
             }
         }
 
-        // TODO: Remove once https://github.com/rust-lang/rust/issues/162834 is resolved
-        // SAFETY: The loop above is stopped as soon as `Record::NUM_CHUNKS` targets are collected
-        unsafe {
-            hint::assert_unchecked(num_found_proofs <= Record::NUM_CHUNKS);
-        }
+        // Targets and placeholders add up to at least `Record::NUM_CHUNKS`
+        debug_assert_eq!(num_found_proofs, Record::NUM_CHUNKS);
 
-        // SAFETY: Initialized this many elements above
-        unsafe { targets[..num_found_proofs].assume_init_ref() }
+        // SAFETY: Targets and placeholders add up to at least `Record::NUM_CHUNKS`, so all
+        // elements were initialized above
+        unsafe { targets.assume_init_ref() }
     }
 
     /// Find proof of space quality for a given challenge

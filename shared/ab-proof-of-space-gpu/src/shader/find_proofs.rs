@@ -48,8 +48,8 @@ pub struct Proofs {
 #[repr(C)]
 pub struct ProofsHost {
     // TODO: Would have been nice to avoid filtering-out on the host
-    /// S-buckets at which proofs were found, there will be more than `Record::NUM_CHUNKS` proofs
-    /// here, needs to be filtered-out by the host
+    /// S-buckets at which proofs were found, there are usually more than `Record::NUM_CHUNKS`
+    /// proofs here, which needs to be filtered-out by the host
     pub mut(self) found_proofs: [u8; NUM_S_BUCKETS / u8::BITS as usize],
     // TODO: Calculate bit mask for proofs found upfront and reduce the size here to just
     //  `NUM_CHUNKS`

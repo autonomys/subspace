@@ -48,7 +48,8 @@ pub struct PosProofs {
     /// of a proof for corresponding s-bucket, so that the whole array of bytes can be thought as a
     /// large set of bits.
     ///
-    /// There will be at most [`Record::NUM_CHUNKS`] proofs produced/bits set to `1`.
+    /// There are always exactly [`Record::NUM_CHUNKS`] proofs produced/bits set to `1`, some of
+    /// which may be [`PosProofs::PLACEHOLDER_PROOF`].
     pub mut(self) found_proofs: [u8; Record::NUM_S_BUCKETS / u8::BITS as usize],
     /// [`Record::NUM_CHUNKS`] proofs, corresponding to set bits of `found_proofs`.
     pub mut(self) proofs: [PosProof; const { Record::NUM_CHUNKS }],
@@ -57,7 +58,14 @@ pub struct PosProofs {
 // TODO: A method that returns hashed proofs (with SIMD) for all s-buckets for plotting
 #[cfg(feature = "alloc")]
 impl PosProofs {
-    /// Get proof for specified s-bucket (if exists).
+    /// Proof for s-buckets that are marked as having a proof without actually having one.
+    ///
+    /// Very rarely there are fewer s-buckets with a proof than [`Record::NUM_CHUNKS`]. Then the
+    /// first s-buckets without a proof are marked as having this one instead, which can be used for
+    /// encoding like any other proof, but it is not a valid proof.
+    pub const PLACEHOLDER_PROOF: [u8; const { PosProof::SIZE }] = [0; _];
+
+    /// Get proof for specified s-bucket (if exists), which may be [`Self::PLACEHOLDER_PROOF`].
     ///
     /// Note that this is not the most efficient API possible, so prefer using the `proofs` field
     /// directly if the use case allows.
