@@ -681,7 +681,7 @@ pub(super) fn has_match(left_y: Y, right_y: Y) -> bool {
         return false;
     }
 
-    let left_r = R::from((u32::from(left_y) - left_bucket_index * u32::from(PARAM_BC)) as u16);
+    let left_r = R::from((u32::from(left_y) % u32::from(PARAM_BC)) as u16);
     let right_r = R::from((u32::from(right_y) % u32::from(PARAM_BC)) as u16);
 
     LeftTargets::new(left_bucket_index % 2 == 1).contains(left_r, right_r)
