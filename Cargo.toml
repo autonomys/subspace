@@ -50,7 +50,9 @@ bincode = { version = "2.0.1" }
 bip39 = "3.0.0"
 bitvec = "1.1.1"
 blake2 = { version = "0.11.0", default-features = false }
-blake3 = { version = "1.8.8", default-features = false }
+# TODO: Remove pin once rust-gpu supports the `raw_eq` intrinsic, 1.8.8 uses it via `Aligned64`
+#  array comparison and SPIR-V shader build fails to compile
+blake3 = { version = "=1.8.7", default-features = false }
 blst = "0.3.17"
 bytes = { version = "1.12.2", default-features = false }
 bytesize = "2.7.0"
