@@ -11,7 +11,9 @@ use crate::chiapos::table::{
     TABLE_1_YS_BATCH_SIMD, compute_f1, compute_f1_simd, compute_fn, compute_fn_simd,
 };
 #[cfg(feature = "alloc")]
-use crate::chiapos::table::{calculate_left_targets, find_matches_in_buckets};
+use crate::chiapos::table::{
+    bucket_size_upper_bound, calculate_left_targets, find_matches_in_buckets,
+};
 #[cfg(feature = "alloc")]
 use alloc::collections::BTreeMap;
 #[cfg(feature = "alloc")]
@@ -300,4 +302,50 @@ fn test_verify_fn() {
     );
     verify_fn::<K, 7, 6>(0x5fec898f, 0x82283d15, 0x14f410, 0x24c3c2, 0x0);
     verify_fn::<K, 7, 6>(0x64ac5db9, 0x7923986, 0x590fd, 0x1c74a2, 0x0);
+}
+
+/// [`bucket_size_upper_bound()`] must hold according to tail probabilities summed directly, and
+/// must not hold for one element less
+#[cfg(feature = "alloc")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_bucket_size_upper_bound() {
+    fn tail_probability(num_elements: usize, bucket_probability: f64, bucket_size: usize) -> f64 {
+        let mut probability = (0..num_elements).fold(1.0, |probability, _| {
+            probability * (1.0 - bucket_probability)
+        });
+        let mut tail_probability = 0.0;
+        for num_in_bucket in 0..num_elements {
+            if num_in_bucket > bucket_size {
+                tail_probability += probability;
+                if probability < tail_probability * 1e-20 {
+                    break;
+                }
+            }
+            probability *= (num_elements - num_in_bucket) as f64 / (num_in_bucket + 1) as f64
+                * bucket_probability
+                / (1.0 - bucket_probability);
+        }
+        tail_probability
+    }
+
+    for (k, security_bits) in [(15, 40), (20, 128)] {
+        let bucket_size = bucket_size_upper_bound(k, security_bits);
+
+        let num_elements = 1_usize << k;
+        let num_values = 1_u64 << (k + PARAM_EXT);
+        let bucket_probability = f64::from(PARAM_BC) / num_values as f64;
+        let num_buckets = num_values.div_ceil(u64::from(PARAM_BC));
+        let max_tail_probability = 2.0_f64.powi(-i32::from(security_bits)) / num_buckets as f64;
+
+        assert!(
+            tail_probability(num_elements, bucket_probability, bucket_size) <= max_tail_probability,
+            "k {k}, security bits {security_bits}, bucket size {bucket_size}"
+        );
+        assert!(
+            tail_probability(num_elements, bucket_probability, bucket_size - 1)
+                > max_tail_probability,
+            "k {k}, security bits {security_bits}, bucket size {bucket_size}"
+        );
+    }
 }

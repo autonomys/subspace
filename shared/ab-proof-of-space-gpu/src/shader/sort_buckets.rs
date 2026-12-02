@@ -11,10 +11,10 @@ use spirv_std_nightly::spirv;
 //  https://github.com/Rust-GPU/rust-gpu/discussions/287 is resolved
 pub const WORKGROUP_SIZE: u32 = 256;
 
-const _: () = {
+const {
     // This implementation assumes the following is true
     assert!(MAX_BUCKET_SIZE == WORKGROUP_SIZE as usize * 2);
-};
+}
 
 #[inline(always)]
 fn perform_compare_swap<T, LessOrEqual>(

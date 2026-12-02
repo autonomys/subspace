@@ -23,9 +23,9 @@ use spirv_std_nightly::spirv;
 //  https://github.com/Rust-GPU/rust-gpu/discussions/287 is resolved
 pub const WORKGROUP_SIZE: u32 = 256;
 
-const _: () = {
+const {
     assert!(crate::shader::find_matches_in_buckets::WORKGROUP_SIZE == WORKGROUP_SIZE);
-};
+}
 
 // TODO: Should be union, but it currently doesn't compile:
 //  https://github.com/Rust-GPU/rust-gpu/issues/241

@@ -1,4 +1,7 @@
-use crate::shader::constants::{MAX_BUCKET_SIZE, NUM_MATCH_BUCKETS, PARAM_BC, REDUCED_BUCKET_SIZE};
+use crate::shader::constants::{
+    MAX_BUCKET_SIZE, NUM_MATCH_BUCKETS, PARAM_BC, PARAM_M, REDUCED_BUCKET_SIZE,
+};
+use crate::shader::find_matches_in_buckets::LeftTarget;
 use crate::shader::find_matches_in_buckets::cpu_tests::find_matches_in_buckets_correct;
 use crate::shader::select_shader_features_limits;
 use crate::shader::types::{Match, Position, PositionExt, PositionR, Y};
@@ -30,9 +33,9 @@ fn find_matches_in_buckets_gpu() {
             .take(parent_table_size)
             .collect::<Vec<_>>();
     let buckets = {
-        let mut buckets = [[PositionR::SENTINEL; MAX_BUCKET_SIZE]; 3];
+        let mut buckets = [[PositionR::SENTINEL; MAX_BUCKET_SIZE]; NUM_BUCKETS];
 
-        let mut total_found = [0usize; 3];
+        let mut total_found = [0usize; NUM_BUCKETS];
         for (position, &y) in parent_table_ys.iter().enumerate() {
             let (bucket_index, r) = y.into_bucket_index_and_r();
             let next_index = total_found[bucket_index as usize];
@@ -48,7 +51,40 @@ fn find_matches_in_buckets_gpu() {
         buckets
     };
 
-    let Some(actual_matches) = block_on(find_matches_in_buckets(&buckets)) else {
+    assert_matches_cpu(&buckets);
+}
+
+/// Every left entry has the same `r` and every one of its targets is present twice in the right
+/// bucket, which results in far more matches than fit into the shared memory of the shader, but
+/// the result must still be the same as on CPU
+#[test]
+fn find_matches_in_buckets_overflow_gpu() {
+    let left_r = 1234;
+    let left_target_ys = (0..u32::from(PARAM_M))
+        .map(|m| u32::from(PARAM_BC) + LeftTarget::new(0, m).calculate(left_r))
+        .collect::<Vec<_>>();
+    let ys = iter::repeat_n(left_r, REDUCED_BUCKET_SIZE)
+        .chain(left_target_ys.iter().copied())
+        .chain(left_target_ys.iter().copied())
+        .map(Y::from)
+        .collect::<Vec<_>>();
+    let mut buckets = [[PositionR::SENTINEL; MAX_BUCKET_SIZE]; NUM_BUCKETS];
+    let mut bucket_sizes = [0_usize; NUM_BUCKETS];
+    for (position, &y) in ys.iter().enumerate() {
+        let (bucket_index, r) = y.into_bucket_index_and_r();
+        let bucket_size = &mut bucket_sizes[bucket_index as usize];
+        buckets[bucket_index as usize][*bucket_size] = PositionR {
+            position: Position::from_u32(position as u32),
+            r,
+        };
+        *bucket_size += 1;
+    }
+
+    assert_matches_cpu(&buckets);
+}
+
+fn assert_matches_cpu(buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]) {
+    let Some(actual_matches) = block_on(find_matches_in_buckets(buckets)) else {
         panic!("No compatible device detected, can't run tests");
     };
 

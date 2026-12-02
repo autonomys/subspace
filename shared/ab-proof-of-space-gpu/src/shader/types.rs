@@ -239,12 +239,9 @@ impl Match {
     }
 
     /// Initially, `Match` assumes the first position is used. This allows changing it to the
-    /// second.
-    ///
-    /// # Safety
-    /// Must only be called once on any `Match` instance.
+    /// second, which must only be done once on any `Match` instance.
     #[inline(always)]
-    pub(super) fn second_second_position(mut self) -> Self {
+    pub(super) fn with_second_position(mut self) -> Self {
         self.0 += 1;
         self
     }
