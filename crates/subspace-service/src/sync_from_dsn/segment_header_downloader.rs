@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use futures::StreamExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
@@ -16,6 +19,11 @@ const SEGMENT_HEADER_NUMBER_PER_REQUEST: u64 = 1000;
 const SEGMENT_HEADER_CONSENSUS_INITIAL_NODES: usize = 20;
 /// How many distinct peers to try before giving up on downloading segment headers batches.
 const SEGMENT_HEADER_PEERS_RETRIES: u32 = 20;
+/// A really large, but still bounded number of segment headers to bound memory usage.
+///
+/// This number will have to grow once the chain size exceeds 128TB, which should not be any time
+/// soon.
+const MAX_SEGMENT_HEADERS: u64 = 1_000_000;
 
 /// Helps downloader segment headers from DSN
 pub struct SegmentHeaderDownloader {
@@ -67,6 +75,16 @@ impl SegmentHeaderDownloader {
             .segment_index()
             .checked_sub(last_known_segment_index)
             .expect("just checked last_segment_header is greater; qed");
+
+        // A peer's claimed tip is unverified here. Bound the one-shot allocation.
+        if u64::from(new_segment_headers_count) > MAX_SEGMENT_HEADERS {
+            return Err(format!(
+                "DSN segment header history size {new_segment_headers_count} exceeds \
+                pre-configured limit of {MAX_SEGMENT_HEADERS} segments. If the history is really \
+                this large (unlikely), the code needs to be updated to reflect that."
+            )
+            .into());
+        }
 
         let mut new_segment_headers =
             Vec::with_capacity(u64::from(new_segment_headers_count) as usize);
