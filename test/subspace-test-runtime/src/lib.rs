@@ -114,7 +114,9 @@ use subspace_core_primitives::segments::{
 use subspace_core_primitives::solutions::SolutionRange;
 use subspace_core_primitives::{PublicKey, Randomness, SlotNumber, U256, hashes};
 pub use subspace_runtime_primitives::extension::BalanceTransferCheckExtension;
-use subspace_runtime_primitives::extension::{BalanceTransferChecks, MaybeBalancesCall};
+use subspace_runtime_primitives::extension::{
+    BalanceTransferChecks, MaybeBalancesCall, SmallOrderEd25519CheckExtension,
+};
 use subspace_runtime_primitives::utility::{
     DefaultNonceProvider, MaybeMultisigCall, MaybeNestedCall, MaybeUtilityCall,
 };
@@ -1097,7 +1099,10 @@ pub type Header = generic::Header<BlockNumber, BlakeTwo256>;
 pub type Block = generic::Block<Header, UncheckedExtrinsic>;
 /// The SignedExtension to the basic transaction logic.
 pub type SignedExtra = (
-    frame_system::CheckNonZeroSender<Runtime>,
+    (
+        frame_system::CheckNonZeroSender<Runtime>,
+        SmallOrderEd25519CheckExtension<Runtime>,
+    ),
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
@@ -1340,7 +1345,10 @@ fn extract_successful_bundles(
 
 fn create_unsigned_general_extrinsic(call: RuntimeCall) -> UncheckedExtrinsic {
     let extra: SignedExtra = (
-        frame_system::CheckNonZeroSender::<Runtime>::new(),
+        (
+            frame_system::CheckNonZeroSender::<Runtime>::new(),
+            SmallOrderEd25519CheckExtension::<Runtime>::new(),
+        ),
         frame_system::CheckSpecVersion::<Runtime>::new(),
         frame_system::CheckTxVersion::<Runtime>::new(),
         frame_system::CheckGenesis::<Runtime>::new(),
@@ -1976,18 +1984,26 @@ impl_runtime_apis! {
 #[cfg(test)]
 mod tests {
     use crate::{
-        AccountId, Balance, Balances, BlockchainHistorySize, MIN_REPLICATION_FACTOR, Runtime,
-        RuntimeConfigs, System, TotalSpacePledged, TransactionFees, Transporter,
+        AccountId, Balance, Balances, BlockchainHistorySize, Executive, MIN_REPLICATION_FACTOR,
+        Runtime, RuntimeCall, RuntimeConfigs, Signature, SignedExtra, System, TotalSpacePledged,
+        TransactionFees, Transporter, UncheckedExtrinsic,
     };
     use frame_support::traits::{
         Currency, ExistenceRequirement, Get, OnFinalize, OnInitialize, WithdrawReasons,
     };
     use pallet_domains::bundle_storage_fund::AccountType;
     use pallet_runtime_configs::EnableDynamicCostOfStorage;
+    use parity_scale_codec::Encode;
+    use sp_core::{Pair as _, sr25519};
     use sp_domains::{DomainId, DomainsTransfersTracker, OperatorId};
     use sp_messenger::messages::ChainId;
-    use sp_runtime::BuildStorage;
-    use sp_runtime::traits::AccountIdConversion;
+    use sp_runtime::generic::{Era, SignedPayload};
+    use sp_runtime::traits::{AccountIdConversion, TransactionExtension};
+    use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
+    use sp_runtime::{BuildStorage, MultiAddress};
+    use subspace_runtime_primitives::extension::{
+        BalanceTransferCheckExtension, SmallOrderEd25519CheckExtension,
+    };
 
     #[test]
     fn test_bundle_storage_fund_account_uniqueness() {
@@ -2092,6 +2108,105 @@ mod tests {
             // even with a nonzero aggregate, the disabled path returns the constant
             Transporter::initialize_domain_balance(DomainId::new(0), 1_000_000).unwrap();
             assert_eq!(TransactionFees::transaction_byte_fee(), 1);
+        });
+    }
+
+    fn signed_extra(nonce: u32) -> SignedExtra {
+        (
+            (
+                frame_system::CheckNonZeroSender::<Runtime>::new(),
+                SmallOrderEd25519CheckExtension::<Runtime>::new(),
+            ),
+            frame_system::CheckSpecVersion::<Runtime>::new(),
+            frame_system::CheckTxVersion::<Runtime>::new(),
+            frame_system::CheckGenesis::<Runtime>::new(),
+            frame_system::CheckMortality::<Runtime>::from(Era::Immortal),
+            frame_system::CheckNonce::<Runtime>::from(nonce.into()),
+            frame_system::CheckWeight::<Runtime>::new(),
+            pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0u128),
+            BalanceTransferCheckExtension::<Runtime>::default(),
+            pallet_subspace::extensions::SubspaceExtension::<Runtime>::new(),
+            pallet_domains::extensions::DomainsExtension::<Runtime>::new(),
+            pallet_messenger::extensions::MessengerExtension::<Runtime>::new(),
+        )
+    }
+
+    fn remark_call() -> RuntimeCall {
+        RuntimeCall::System(frame_system::Call::remark { remark: vec![] })
+    }
+
+    fn signing_payload(call: &RuntimeCall, extra: &SignedExtra) -> Vec<u8> {
+        let implicit = <SignedExtra as TransactionExtension<RuntimeCall>>::implicit(extra)
+            .expect("implicit data must be available in the test environment");
+        SignedPayload::<RuntimeCall, SignedExtra>::from_raw(call.clone(), extra.clone(), implicit)
+            .using_encoded(|encoded| encoded.to_vec())
+    }
+
+    #[test]
+    fn small_order_ed25519_signed_extrinsic_is_rejected() {
+        let ordinary_pair = sr25519::Pair::from_seed(&[3u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(
+                AccountId::new(ordinary_pair.public().to_raw()),
+                INITIAL_BALANCE,
+            )],
+            dev_accounts: None,
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            frame_system::BlockHash::<Runtime>::insert(0u32, sp_core::H256::default());
+        });
+
+        ext.execute_with(|| {
+            let call = remark_call();
+
+            // An ordinary sr25519 sender validates.
+            let ordinary_extra = signed_extra(0);
+            let ordinary_payload = signing_payload(&call, &ordinary_extra);
+            let ordinary_signature = Signature::Sr25519(ordinary_pair.sign(&ordinary_payload));
+            let ordinary_extrinsic = UncheckedExtrinsic::new_signed(
+                call.clone(),
+                MultiAddress::Id(AccountId::new(ordinary_pair.public().to_raw())),
+                ordinary_signature,
+                ordinary_extra,
+            );
+            let result = Executive::validate_transaction(
+                TransactionSource::External,
+                ordinary_extrinsic,
+                Default::default(),
+            );
+            assert!(
+                result.is_ok(),
+                "ordinary signed extrinsic rejected: {result:?}"
+            );
+
+            // The identity Ed25519 account is non-zero, so `CheckNonZeroSender` lets it
+            // through, and ZIP-215 verification accepts the forged signature; the
+            // `SmallOrderEd25519CheckExtension` rejects it with `BadSigner`.
+            let mut sender = [0u8; 32];
+            sender[0] = 0x01;
+            let mut forged = [0u8; 64];
+            forged[0] = 0x01;
+            let forged_signature =
+                Signature::Ed25519(sp_core::ed25519::Signature::from_raw(forged));
+            let forged_extrinsic = UncheckedExtrinsic::new_signed(
+                call,
+                MultiAddress::Id(AccountId::new(sender)),
+                forged_signature,
+                signed_extra(0),
+            );
+            let result = Executive::validate_transaction(
+                TransactionSource::External,
+                forged_extrinsic,
+                Default::default(),
+            );
+            assert_eq!(result, Err(InvalidTransaction::BadSigner.into()));
         });
     }
 }

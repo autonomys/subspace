@@ -70,6 +70,7 @@ use sp_subspace_mmr::domain_mmr_runtime_interface::{
 use sp_subspace_mmr::{ConsensusChainMmrLeafProof, MmrLeaf};
 use sp_version::RuntimeVersion;
 use static_assertions::const_assert;
+use subspace_runtime_primitives::extension::SmallOrderEd25519CheckExtension;
 use subspace_runtime_primitives::utility::DefaultNonceProvider;
 use subspace_runtime_primitives::{
     AI3, BlockHashFor, BlockNumber as ConsensusBlockNumber, DomainEventSegmentSize, ExtrinsicFor,
@@ -89,6 +90,7 @@ pub type BlockId = generic::BlockId<Block>;
 /// The SignedExtension to the basic transaction logic.
 pub type SignedExtra = (
     frame_system::CheckNonZeroSender<Runtime>,
+    SmallOrderEd25519CheckExtension<Runtime>,
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
@@ -102,6 +104,7 @@ pub type SignedExtra = (
 /// The Custom SignedExtension used for pre_dispatch checks for bundle extrinsic verification
 pub type CustomSignedExtra = (
     frame_system::CheckNonZeroSender<Runtime>,
+    SmallOrderEd25519CheckExtension<Runtime>,
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
@@ -614,7 +617,7 @@ pub fn extract_signer(
 fn extrinsic_era(extrinsic: &ExtrinsicFor<Block>) -> Option<Era> {
     match &extrinsic.preamble {
         Preamble::Bare(_) | Preamble::General(_) => None,
-        Preamble::Signed(_, _, extra) => Some(extra.4.0),
+        Preamble::Signed(_, _, extra) => Some(extra.5.0),
     }
 }
 
@@ -639,6 +642,7 @@ where
 fn create_unsigned_general_extrinsic(call: RuntimeCall) -> UncheckedExtrinsic {
     let extra: SignedExtra = (
         frame_system::CheckNonZeroSender::<Runtime>::new(),
+        SmallOrderEd25519CheckExtension::<Runtime>::new(),
         frame_system::CheckSpecVersion::<Runtime>::new(),
         frame_system::CheckTxVersion::<Runtime>::new(),
         frame_system::CheckGenesis::<Runtime>::new(),
@@ -709,8 +713,9 @@ fn check_transaction_and_do_pre_dispatch_inner(
                 extra.3,
                 extra.4,
                 extra.5,
-                extra.6.clone(),
-                extra.7,
+                extra.6,
+                extra.7.clone(),
+                extra.8,
                 pallet_messenger::extensions::MessengerTrustedMmrExtension::<Runtime>::new(),
             );
             let origin = RuntimeOrigin::signed(account_id);
