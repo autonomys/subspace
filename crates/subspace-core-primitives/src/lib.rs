@@ -6,6 +6,7 @@
 #![feature(const_trait_impl, portable_simd, step_trait)]
 
 pub mod checksum;
+pub mod ed25519;
 pub mod hashes;
 pub mod objects;
 pub mod pieces;

@@ -94,6 +94,7 @@ use sp_subspace_mmr::domain_mmr_runtime_interface::{
 use sp_subspace_mmr::{ConsensusChainMmrLeafProof, MmrLeaf};
 use sp_version::RuntimeVersion;
 use static_assertions::const_assert;
+use subspace_runtime_primitives::extension::SmallOrderEd25519CheckExtension;
 use subspace_runtime_primitives::utility::{MaybeNestedCall, MaybeUtilityCall};
 use subspace_runtime_primitives::{
     AI3, BlockHashFor, BlockNumber as ConsensusBlockNumber, DomainEventSegmentSize, ExtrinsicFor,
@@ -119,6 +120,7 @@ pub type Precompiles = sp_evm_precompiles::Precompiles<Runtime>;
 /// The SignedExtension to the basic transaction logic.
 pub type SignedExtra = (
     frame_system::CheckNonZeroSender<Runtime>,
+    SmallOrderEd25519CheckExtension<Runtime>,
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
@@ -134,6 +136,7 @@ pub type SignedExtra = (
 /// Only Nonce check is updated and rest remains same
 type CustomSignedExtra = (
     frame_system::CheckNonZeroSender<Runtime>,
+    SmallOrderEd25519CheckExtension<Runtime>,
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
@@ -1011,7 +1014,7 @@ pub fn extract_signer(
 fn extrinsic_era(extrinsic: &ExtrinsicFor<Block>) -> Option<Era> {
     match &extrinsic.0.preamble {
         Preamble::Bare(_) | Preamble::General(_) => None,
-        Preamble::Signed(_, _, extra) => Some(extra.4.0),
+        Preamble::Signed(_, _, extra) => Some(extra.5.0),
     }
 }
 
@@ -1137,10 +1140,11 @@ fn check_transaction_and_do_pre_dispatch_inner(
                     extra.2,
                     extra.3,
                     extra.4,
-                    pallet_evm_tracker::CheckNonce::from(extra.5.0),
-                    extra.6,
-                    extra.7.clone(),
-                    extra.8,
+                    extra.5,
+                    pallet_evm_tracker::CheckNonce::from(extra.6.0),
+                    extra.7,
+                    extra.8.clone(),
+                    extra.9,
                     pallet_messenger::extensions::MessengerTrustedMmrExtension::<Runtime>::new(),
                 );
 
@@ -1162,10 +1166,11 @@ fn check_transaction_and_do_pre_dispatch_inner(
                     extra.2,
                     extra.3,
                     extra.4,
-                    pallet_evm_tracker::CheckNonce::from(extra.5.0),
-                    extra.6,
-                    extra.7.clone(),
-                    extra.8,
+                    extra.5,
+                    pallet_evm_tracker::CheckNonce::from(extra.6.0),
+                    extra.7,
+                    extra.8.clone(),
+                    extra.9,
                     // trusted MMR extension here does not matter since this extension
                     // will only affect unsigned extrinsics but not signed extrinsics
                     pallet_messenger::extensions::MessengerTrustedMmrExtension::<Runtime>::new(),
@@ -1210,6 +1215,7 @@ where
 fn create_unsigned_general_extrinsic(call: RuntimeCall) -> UncheckedExtrinsic {
     let extra: SignedExtra = (
         frame_system::CheckNonZeroSender::<Runtime>::new(),
+        SmallOrderEd25519CheckExtension::<Runtime>::new(),
         frame_system::CheckSpecVersion::<Runtime>::new(),
         frame_system::CheckTxVersion::<Runtime>::new(),
         frame_system::CheckGenesis::<Runtime>::new(),

@@ -29,7 +29,9 @@ use std::error::Error;
 use std::sync::Arc;
 use subspace_core_primitives::pot::PotOutput;
 use subspace_runtime::{Runtime, RuntimeCall, SignedExtra, UncheckedExtrinsic};
-use subspace_runtime_primitives::extension::BalanceTransferCheckExtension;
+use subspace_runtime_primitives::extension::{
+    BalanceTransferCheckExtension, SmallOrderEd25519CheckExtension,
+};
 use subspace_runtime_primitives::opaque::Block as CBlock;
 use subspace_runtime_primitives::{AccountId, Balance, BlockHashFor, HeaderFor, Nonce};
 
@@ -403,7 +405,10 @@ fn get_singed_extra(best_number: u64, immortal: bool, nonce: Nonce) -> SignedExt
         .map(|c| c / 2)
         .unwrap_or(2);
     (
-        frame_system::CheckNonZeroSender::<Runtime>::new(),
+        (
+            frame_system::CheckNonZeroSender::<Runtime>::new(),
+            SmallOrderEd25519CheckExtension::<Runtime>::new(),
+        ),
         frame_system::CheckSpecVersion::<Runtime>::new(),
         frame_system::CheckTxVersion::<Runtime>::new(),
         frame_system::CheckGenesis::<Runtime>::new(),
@@ -434,7 +439,7 @@ pub fn construct_signed_extrinsic(
         call.clone(),
         extra.clone(),
         (
-            (),
+            ((), ()),
             subspace_runtime::VERSION.spec_version,
             subspace_runtime::VERSION.transaction_version,
             consensus_chain_info.genesis_hash,
