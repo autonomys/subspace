@@ -1,0 +1,107 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/subspace-core-primitives/src/ed25519.rs`."><title>ed25519.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="subspace_core_primitives" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0-nightly (e7769602a 2026-08-24)" data-channel="nightly" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">subspace_core_primitives/</div>ed25519.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Ed25519 helpers
+<a href=#2 id=2 data-nosnippet>2</a>
+<a href=#3 id=3 data-nosnippet>3</a>/// Small-order Ed25519 point encodings, with the sign bit clear.
+<a href=#4 id=4 data-nosnippet>4</a>///
+<a href=#5 id=5 data-nosnippet>5</a>/// Copied from libsodium's `ge25519_has_small_order` blacklist (ref10):
+<a href=#6 id=6 data-nosnippet>6</a>/// https://github.com/jedisct1/libsodium/blob/1.0.20/src/libsodium/crypto_core/ed25519/ref10/ed25519_ref10.c#L1073-L1127
+<a href=#7 id=7 data-nosnippet>7</a></span><span class="kw">const </span>SMALL_ORDER_ED25519_ENCODINGS: [[u8; <span class="number">32</span>]; <span class="number">7</span>] = [
+<a href=#8 id=8 data-nosnippet>8</a>    <span class="comment">// 0 (order 4)
+<a href=#9 id=9 data-nosnippet>9</a>    </span>[<span class="number">0</span>; <span class="number">32</span>],
+<a href=#10 id=10 data-nosnippet>10</a>    <span class="comment">// 1 (order 1)
+<a href=#11 id=11 data-nosnippet>11</a>    </span>[
+<a href=#12 id=12 data-nosnippet>12</a>        <span class="number">0x01</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>,
+<a href=#13 id=13 data-nosnippet>13</a>        <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>, <span class="number">0x00</span>,
+<a href=#14 id=14 data-nosnippet>14</a>        <span class="number">0x00</span>, <span class="number">0x00</span>,
+<a href=#15 id=15 data-nosnippet>15</a>    ],
+<a href=#16 id=16 data-nosnippet>16</a>    <span class="comment">// 2707385501144840649318225287225658788936804267575313519463743609750303402022 (order 8)
+<a href=#17 id=17 data-nosnippet>17</a>    </span>[
+<a href=#18 id=18 data-nosnippet>18</a>        <span class="number">0x26</span>, <span class="number">0xe8</span>, <span class="number">0x95</span>, <span class="number">0x8f</span>, <span class="number">0xc2</span>, <span class="number">0xb2</span>, <span class="number">0x27</span>, <span class="number">0xb0</span>, <span class="number">0x45</span>, <span class="number">0xc3</span>, <span class="number">0xf4</span>, <span class="number">0x89</span>, <span class="number">0xf2</span>, <span class="number">0xef</span>, <span class="number">0x98</span>,
+<a href=#19 id=19 data-nosnippet>19</a>        <span class="number">0xf0</span>, <span class="number">0xd5</span>, <span class="number">0xdf</span>, <span class="number">0xac</span>, <span class="number">0x05</span>, <span class="number">0xd3</span>, <span class="number">0xc6</span>, <span class="number">0x33</span>, <span class="number">0x39</span>, <span class="number">0xb1</span>, <span class="number">0x38</span>, <span class="number">0x02</span>, <span class="number">0x88</span>, <span class="number">0x6d</span>, <span class="number">0x53</span>,
+<a href=#20 id=20 data-nosnippet>20</a>        <span class="number">0xfc</span>, <span class="number">0x05</span>,
+<a href=#21 id=21 data-nosnippet>21</a>    ],
+<a href=#22 id=22 data-nosnippet>22</a>    <span class="comment">// 55188659117513257062467267217118295137698188065244968500265048394206261417927 (order 8)
+<a href=#23 id=23 data-nosnippet>23</a>    </span>[
+<a href=#24 id=24 data-nosnippet>24</a>        <span class="number">0xc7</span>, <span class="number">0x17</span>, <span class="number">0x6a</span>, <span class="number">0x70</span>, <span class="number">0x3d</span>, <span class="number">0x4d</span>, <span class="number">0xd8</span>, <span class="number">0x4f</span>, <span class="number">0xba</span>, <span class="number">0x3c</span>, <span class="number">0x0b</span>, <span class="number">0x76</span>, <span class="number">0x0d</span>, <span class="number">0x10</span>, <span class="number">0x67</span>,
+<a href=#25 id=25 data-nosnippet>25</a>        <span class="number">0x0f</span>, <span class="number">0x2a</span>, <span class="number">0x20</span>, <span class="number">0x53</span>, <span class="number">0xfa</span>, <span class="number">0x2c</span>, <span class="number">0x39</span>, <span class="number">0xcc</span>, <span class="number">0xc6</span>, <span class="number">0x4e</span>, <span class="number">0xc7</span>, <span class="number">0xfd</span>, <span class="number">0x77</span>, <span class="number">0x92</span>, <span class="number">0xac</span>,
+<a href=#26 id=26 data-nosnippet>26</a>        <span class="number">0x03</span>, <span class="number">0x7a</span>,
+<a href=#27 id=27 data-nosnippet>27</a>    ],
+<a href=#28 id=28 data-nosnippet>28</a>    <span class="comment">// p-1 (order 2)
+<a href=#29 id=29 data-nosnippet>29</a>    </span>[
+<a href=#30 id=30 data-nosnippet>30</a>        <span class="number">0xec</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>,
+<a href=#31 id=31 data-nosnippet>31</a>        <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>,
+<a href=#32 id=32 data-nosnippet>32</a>        <span class="number">0xff</span>, <span class="number">0x7f</span>,
+<a href=#33 id=33 data-nosnippet>33</a>    ],
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="comment">// p (order 4)
+<a href=#35 id=35 data-nosnippet>35</a>    </span>[
+<a href=#36 id=36 data-nosnippet>36</a>        <span class="number">0xed</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>,
+<a href=#37 id=37 data-nosnippet>37</a>        <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>,
+<a href=#38 id=38 data-nosnippet>38</a>        <span class="number">0xff</span>, <span class="number">0x7f</span>,
+<a href=#39 id=39 data-nosnippet>39</a>    ],
+<a href=#40 id=40 data-nosnippet>40</a>    <span class="comment">// p+1 (order 1)
+<a href=#41 id=41 data-nosnippet>41</a>    </span>[
+<a href=#42 id=42 data-nosnippet>42</a>        <span class="number">0xee</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>,
+<a href=#43 id=43 data-nosnippet>43</a>        <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>, <span class="number">0xff</span>,
+<a href=#44 id=44 data-nosnippet>44</a>        <span class="number">0xff</span>, <span class="number">0x7f</span>,
+<a href=#45 id=45 data-nosnippet>45</a>    ],
+<a href=#46 id=46 data-nosnippet>46</a>];
+<a href=#47 id=47 data-nosnippet>47</a>
+<a href=#48 id=48 data-nosnippet>48</a><span class="doccomment">/// Returns `true` when `encoded` is a small-order Ed25519 point encoding.
+<a href=#49 id=49 data-nosnippet>49</a>///
+<a href=#50 id=50 data-nosnippet>50</a>/// Ed25519 verification accepts small-order public keys. A signature under such a key can
+<a href=#51 id=51 data-nosnippet>51</a>/// verify for arbitrary data, so callers that verify Ed25519 signatures should reject these
+<a href=#52 id=52 data-nosnippet>52</a>/// encodings. The sign bit is masked before comparing, which also covers the sign-bit twin of
+<a href=#53 id=53 data-nosnippet>53</a>/// every table entry.
+<a href=#54 id=54 data-nosnippet>54</a>///
+<a href=#55 id=55 data-nosnippet>55</a>/// The argument is exactly 32 bytes because an Ed25519 public key is a 32-byte curve-point
+<a href=#56 id=56 data-nosnippet>56</a>/// encoding; callers convert first, so a wrong length is a compile error rather than a silent
+<a href=#57 id=57 data-nosnippet>57</a>/// pass.
+<a href=#58 id=58 data-nosnippet>58</a></span><span class="kw">pub fn </span>is_small_order_ed25519_encoding(encoded: <span class="kw-2">&amp;</span>[u8; <span class="number">32</span>]) -&gt; bool {
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="kw">let </span><span class="kw-2">mut </span>encoding = <span class="kw-2">*</span>encoded;
+<a href=#60 id=60 data-nosnippet>60</a>    encoding[<span class="number">31</span>] &amp;= <span class="number">0x7f</span>;
+<a href=#61 id=61 data-nosnippet>61</a>    SMALL_ORDER_ED25519_ENCODINGS.contains(<span class="kw-2">&amp;</span>encoding)
+<a href=#62 id=62 data-nosnippet>62</a>}
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a><span class="attr">#[cfg(test)]
+<a href=#65 id=65 data-nosnippet>65</a></span><span class="kw">mod </span>tests {
+<a href=#66 id=66 data-nosnippet>66</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#67 id=67 data-nosnippet>67</a>
+<a href=#68 id=68 data-nosnippet>68</a>    <span class="attr">#[test]
+<a href=#69 id=69 data-nosnippet>69</a>    </span><span class="kw">fn </span>rejects_all_zero_and_sign_bit_twin() {
+<a href=#70 id=70 data-nosnippet>70</a>        <span class="macro">assert!</span>(is_small_order_ed25519_encoding(<span class="kw-2">&amp;</span>[<span class="number">0u8</span>; <span class="number">32</span>]));
+<a href=#71 id=71 data-nosnippet>71</a>
+<a href=#72 id=72 data-nosnippet>72</a>        <span class="kw">let </span><span class="kw-2">mut </span>twin = [<span class="number">0u8</span>; <span class="number">32</span>];
+<a href=#73 id=73 data-nosnippet>73</a>        twin[<span class="number">31</span>] = <span class="number">0x80</span>;
+<a href=#74 id=74 data-nosnippet>74</a>        <span class="macro">assert!</span>(is_small_order_ed25519_encoding(<span class="kw-2">&amp;</span>twin));
+<a href=#75 id=75 data-nosnippet>75</a>    }
+<a href=#76 id=76 data-nosnippet>76</a>
+<a href=#77 id=77 data-nosnippet>77</a>    <span class="attr">#[test]
+<a href=#78 id=78 data-nosnippet>78</a>    </span><span class="kw">fn </span>rejects_every_encoding_and_sign_bit_twin() {
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="kw">for </span>encoding <span class="kw">in </span>SMALL_ORDER_ED25519_ENCODINGS {
+<a href=#80 id=80 data-nosnippet>80</a>            <span class="macro">assert!</span>(is_small_order_ed25519_encoding(<span class="kw-2">&amp;</span>encoding));
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a>            <span class="kw">let </span><span class="kw-2">mut </span>twin = encoding;
+<a href=#83 id=83 data-nosnippet>83</a>            twin[<span class="number">31</span>] |= <span class="number">0x80</span>;
+<a href=#84 id=84 data-nosnippet>84</a>            <span class="macro">assert!</span>(is_small_order_ed25519_encoding(<span class="kw-2">&amp;</span>twin));
+<a href=#85 id=85 data-nosnippet>85</a>        }
+<a href=#86 id=86 data-nosnippet>86</a>    }
+<a href=#87 id=87 data-nosnippet>87</a>
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="attr">#[test]
+<a href=#89 id=89 data-nosnippet>89</a>    </span><span class="kw">fn </span>accepts_ordinary_ed25519_and_sr25519_public_keys() {
+<a href=#90 id=90 data-nosnippet>90</a>        <span class="comment">// RFC 8032 Ed25519 TEST 1 public key
+<a href=#91 id=91 data-nosnippet>91</a>        </span><span class="kw">let </span>ed25519_public: [u8; <span class="number">32</span>] =
+<a href=#92 id=92 data-nosnippet>92</a>            hex::decode(<span class="string">"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"</span>)
+<a href=#93 id=93 data-nosnippet>93</a>                .unwrap()
+<a href=#94 id=94 data-nosnippet>94</a>                .try_into()
+<a href=#95 id=95 data-nosnippet>95</a>                .unwrap();
+<a href=#96 id=96 data-nosnippet>96</a>        <span class="comment">// Substrate dev account Alice (sr25519)
+<a href=#97 id=97 data-nosnippet>97</a>        </span><span class="kw">let </span>sr25519_public: [u8; <span class="number">32</span>] =
+<a href=#98 id=98 data-nosnippet>98</a>            hex::decode(<span class="string">"d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"</span>)
+<a href=#99 id=99 data-nosnippet>99</a>                .unwrap()
+<a href=#100 id=100 data-nosnippet>100</a>                .try_into()
+<a href=#101 id=101 data-nosnippet>101</a>                .unwrap();
+<a href=#102 id=102 data-nosnippet>102</a>
+<a href=#103 id=103 data-nosnippet>103</a>        <span class="macro">assert!</span>(!is_small_order_ed25519_encoding(<span class="kw-2">&amp;</span>ed25519_public));
+<a href=#104 id=104 data-nosnippet>104</a>        <span class="macro">assert!</span>(!is_small_order_ed25519_encoding(<span class="kw-2">&amp;</span>sr25519_public));
+<a href=#105 id=105 data-nosnippet>105</a>    }
+<a href=#106 id=106 data-nosnippet>106</a>}
+</code></pre></div></section></main></body></html>
