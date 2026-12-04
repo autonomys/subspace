@@ -18,6 +18,7 @@ scale-info = { workspace = true, features = ["derive"] }
 sp-core.workspace = true
 sp-externalities.workspace = true
 sp-runtime-interface.workspace = true
+subspace-core-primitives.workspace = true
 subspace-runtime-primitives.workspace = true
 x509-parser = { workspace = true, features = ["verify"], optional = true }
 
@@ -29,6 +30,7 @@ std = [
     "sp-core/std",
     "sp-externalities/std",
     "sp-runtime-interface/std",
+    "subspace-core-primitives/std",
     "subspace-runtime-primitives/std",
     "x509-parser"
 ]

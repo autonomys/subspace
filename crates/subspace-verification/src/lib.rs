@@ -105,6 +105,13 @@ pub fn check_reward_signature(
     public_key: &PublicKey,
     reward_signing_context: &SigningContext,
 ) -> Result<(), SignatureError> {
+    // The Ristretto identity (all-zero encoding) is a valid sr25519 public key under which a
+    // forged signature verifies for arbitrary data, so reject it. Generated sr25519 keys are
+    // not the identity.
+    if public_key.as_ref().iter().all(|byte| *byte == 0) {
+        return Err(SignatureError::InvalidKey);
+    }
+
     let public_key = schnorrkel::PublicKey::from_bytes(public_key.as_ref())?;
     let signature = schnorrkel::Signature::from_bytes(signature.as_ref())?;
     public_key.verify(reward_signing_context.bytes(hash), &signature)
@@ -478,4 +485,65 @@ pub fn derive_next_solution_range(
         current_solution_range / 4,
         current_solution_range.saturating_mul(4),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schnorrkel::{ExpansionMode, Keypair, MiniSecretKey, signing_context};
+    use subspace_core_primitives::REWARD_SIGNING_CONTEXT;
+
+    const HASH: [u8; 32] = [7u8; 32];
+
+    fn ordinary_pair() -> Keypair {
+        MiniSecretKey::from_bytes(&[7u8; 32])
+            .unwrap()
+            .expand_to_keypair(ExpansionMode::Ed25519)
+    }
+
+    /// R = identity, s = 0 with the schnorrkel marker bit set.
+    fn forged_identity_signature() -> RewardSignature {
+        let mut signature = [0u8; RewardSignature::SIZE];
+        signature[63] = 0x80;
+        RewardSignature::from(signature)
+    }
+
+    #[test]
+    fn rejects_identity_sr25519_reward_signer_that_schnorrkel_accepts() {
+        let public_key = PublicKey::from([0u8; 32]);
+        let signature = forged_identity_signature();
+        let context = signing_context(REWARD_SIGNING_CONTEXT);
+
+        // Control: the underlying verifier accepts this forgery, so only the identity check
+        // can reject it.
+        let schnorrkel_public_key = schnorrkel::PublicKey::from_bytes(public_key.as_ref()).unwrap();
+        let schnorrkel_signature = schnorrkel::Signature::from_bytes(signature.as_ref()).unwrap();
+        assert!(
+            schnorrkel_public_key
+                .verify(context.bytes(&HASH), &schnorrkel_signature)
+                .is_ok()
+        );
+
+        assert!(matches!(
+            check_reward_signature(&HASH, &signature, &public_key, &context),
+            Err(SignatureError::InvalidKey)
+        ));
+    }
+
+    #[test]
+    fn accepts_ordinary_sr25519_reward_signature() {
+        let pair = ordinary_pair();
+        let public_key = PublicKey::from(pair.public.to_bytes());
+        let signature = RewardSignature::from(
+            pair.sign(signing_context(REWARD_SIGNING_CONTEXT).bytes(&HASH))
+                .to_bytes(),
+        );
+        let context = signing_context(REWARD_SIGNING_CONTEXT);
+
+        assert!(check_reward_signature(&HASH, &signature, &public_key, &context).is_ok());
+
+        let mut tampered = HASH;
+        tampered[0] ^= 1;
+        assert!(check_reward_signature(&tampered, &signature, &public_key, &context).is_err());
+    }
 }
