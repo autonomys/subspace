@@ -195,8 +195,8 @@ jobs:
       matrix:
         os: ["ubuntu-22.04", "windows-2022", "macos-26"]
     runs-on: ${{ matrix.os }}
-    # Don't use the full 6 hours if a test hangs
-    timeout-minutes: 120
+    # Don't use the full 6 hours if a test hangs; only the macOS arm64 leg needs the extra hour
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 180 || 120 }}
 
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
