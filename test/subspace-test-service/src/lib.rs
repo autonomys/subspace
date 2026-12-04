@@ -90,7 +90,9 @@ use std::time::Duration;
 use subspace_core_primitives::pot::PotOutput;
 use subspace_core_primitives::solutions::Solution;
 use subspace_core_primitives::{BlockNumber, PublicKey};
-use subspace_runtime_primitives::extension::BalanceTransferCheckExtension;
+use subspace_runtime_primitives::extension::{
+    BalanceTransferCheckExtension, SmallOrderEd25519CheckExtension,
+};
 use subspace_runtime_primitives::opaque::Block;
 use subspace_runtime_primitives::{
     AccountId, Balance, BlockHashFor, ExtrinsicFor, Hash, HeaderFor, Signature,
@@ -1587,7 +1589,10 @@ fn get_signed_extra(
         .map(|c| c / 2)
         .unwrap_or(2);
     (
-        frame_system::CheckNonZeroSender::<Runtime>::new(),
+        (
+            frame_system::CheckNonZeroSender::<Runtime>::new(),
+            SmallOrderEd25519CheckExtension::<Runtime>::new(),
+        ),
         frame_system::CheckSpecVersion::<Runtime>::new(),
         frame_system::CheckTxVersion::<Runtime>::new(),
         frame_system::CheckGenesis::<Runtime>::new(),
@@ -1632,7 +1637,20 @@ where
         >::from_raw(
             function,
             extra.clone(),
-            ((), 100, 1, genesis_block, current_block_hash, (), (), (), (), (), (),()),
+            (
+                ((), ()),
+                100,
+                1,
+                genesis_block,
+                current_block_hash,
+                (),
+                (),
+                (),
+                (),
+                (),
+                (),
+                (),
+            ),
         ),
         extra,
     )

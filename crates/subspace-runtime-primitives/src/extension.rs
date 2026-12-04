@@ -19,6 +19,7 @@ use sp_runtime::traits::{
 use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionValidityError, ValidTransaction,
 };
+use subspace_core_primitives::ed25519::is_small_order_ed25519_encoding;
 
 /// Maximum number of calls we benchmarked for.
 const MAXIMUM_NUMBER_OF_CALLS: u32 = 5_000;
@@ -202,5 +203,115 @@ where
     ) -> Result<Weight, TransactionValidityError> {
         let Pre::Refund(weight) = pre;
         Ok(weight)
+    }
+}
+
+/// Reject senders whose account id is a small-order Ed25519 encoding.
+///
+/// Ed25519 signature verification follows ZIP-215, which accepts public keys that are
+/// small-order curve points. A signature under such a key can verify for any message, so
+/// anyone can author signed extrinsics from those accounts. None of these encodings can
+/// belong to an account with a known secret key, so rejecting them cannot lock out a
+/// legitimate sender.
+///
+/// The check applies only where the runtime's `AccountId` encodes to exactly 32 bytes, as
+/// `AccountId32` does. A runtime whose account id is a different width or a wrapper encoding
+/// is let through, and this extension does not guard it; such a runtime would need its own
+/// length-aware check.
+#[derive(Debug, Encode, Decode, Clone, Eq, PartialEq, TypeInfo, DecodeWithMemTracking)]
+#[scale_info(skip_type_params(Runtime))]
+pub struct SmallOrderEd25519CheckExtension<Runtime>(PhantomData<Runtime>);
+
+impl<Runtime> SmallOrderEd25519CheckExtension<Runtime> {
+    pub fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<Runtime> Default for SmallOrderEd25519CheckExtension<Runtime> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Runtime> TransactionExtension<RuntimeCallFor<Runtime>>
+    for SmallOrderEd25519CheckExtension<Runtime>
+where
+    Runtime: Config + scale_info::TypeInfo + fmt::Debug + Send + Sync,
+    <RuntimeCallFor<Runtime> as Dispatchable>::RuntimeOrigin:
+        AsSystemOriginSigner<<Runtime as Config>::AccountId> + Clone,
+{
+    const IDENTIFIER: &'static str = "SmallOrderEd25519CheckExtension";
+    type Implicit = ();
+    type Val = ();
+    type Pre = ();
+
+    fn weight(&self, _call: &RuntimeCallFor<Runtime>) -> Weight {
+        Weight::zero()
+    }
+
+    fn validate(
+        &self,
+        origin: OriginFor<Runtime>,
+        _call: &RuntimeCallFor<Runtime>,
+        _info: &DispatchInfoOf<RuntimeCallFor<Runtime>>,
+        _len: usize,
+        _self_implicit: Self::Implicit,
+        _inherited_implication: &impl Encode,
+        _source: TransactionSource,
+    ) -> ValidateResult<Self::Val, RuntimeCallFor<Runtime>> {
+        if let Some(signer) = origin.as_system_origin_signer()
+            && signer.using_encoded(|encoded| {
+                // `AccountId32` always encodes to exactly 32 bytes; any other length is not an
+                // Ed25519 point encoding and cannot be this check's worry.
+                <&[u8; 32]>::try_from(encoded).is_ok_and(is_small_order_ed25519_encoding)
+            })
+        {
+            return Err(InvalidTransaction::BadSigner.into());
+        }
+
+        Ok((ValidTransaction::default(), (), origin))
+    }
+
+    fn prepare(
+        self,
+        _val: Self::Val,
+        _origin: &DispatchOriginOf<RuntimeCallFor<Runtime>>,
+        _call: &RuntimeCallFor<Runtime>,
+        _info: &DispatchInfoOf<RuntimeCallFor<Runtime>>,
+        _len: usize,
+    ) -> Result<Self::Pre, TransactionValidityError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sp_core::{Pair as _, ed25519, sr25519};
+
+    #[test]
+    fn rejects_all_zero_account_id() {
+        assert!(is_small_order_ed25519_encoding(&[0u8; 32]));
+    }
+
+    #[test]
+    fn rejects_non_zero_torsion_point_and_sign_bit_twin() {
+        let mut order_two = [0xff; 32];
+        order_two[0] = 0xec;
+        order_two[31] = 0x7f;
+        assert!(is_small_order_ed25519_encoding(&order_two));
+
+        order_two[31] |= 0x80;
+        assert!(is_small_order_ed25519_encoding(&order_two));
+    }
+
+    #[test]
+    fn accepts_ordinary_ed25519_and_sr25519_public_keys() {
+        let ed25519_public = ed25519::Pair::from_seed(&[7u8; 32]).public();
+        let sr25519_public = sr25519::Pair::from_seed(&[9u8; 32]).public();
+
+        assert!(!is_small_order_ed25519_encoding(&ed25519_public.to_raw()));
+        assert!(!is_small_order_ed25519_encoding(&sr25519_public.to_raw()));
     }
 }

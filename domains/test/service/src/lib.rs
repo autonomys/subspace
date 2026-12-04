@@ -50,6 +50,7 @@ use sp_runtime::traits::{AsSystemOriginSigner, Dispatchable};
 use std::fmt::{Debug, Display};
 use std::net::SocketAddr;
 use std::str::FromStr;
+use subspace_runtime_primitives::extension::SmallOrderEd25519CheckExtension;
 
 /// The domain id of the evm domain
 pub const EVM_DOMAIN_ID: DomainId = DomainId::new(0u32);
@@ -207,6 +208,7 @@ pub fn node_config(
 
 type SignedExtraFor<Runtime> = (
     frame_system::CheckNonZeroSender<Runtime>,
+    SmallOrderEd25519CheckExtension<Runtime>,
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
@@ -236,7 +238,12 @@ pub fn construct_extrinsic_raw_payload<Runtime, Client>(
     SignedExtraFor<Runtime>,
 )
 where
-    Runtime: frame_system::Config<Hash = H256> + pallet_transaction_payment::Config + Send + Sync,
+    Runtime: frame_system::Config<Hash = H256>
+        + pallet_transaction_payment::Config
+        + frame_support::pallet_prelude::TypeInfo
+        + Debug
+        + Send
+        + Sync,
     RuntimeCallFor<Runtime>:
         Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo> + Send + Sync,
     BalanceOf<Runtime>: Send + Sync + From<u64> + sp_runtime::FixedPointOperand,
@@ -254,6 +261,7 @@ where
         .unwrap_or(2);
     let extra: SignedExtraFor<Runtime> = (
         frame_system::CheckNonZeroSender::<Runtime>::new(),
+        SmallOrderEd25519CheckExtension::<Runtime>::new(),
         frame_system::CheckSpecVersion::<Runtime>::new(),
         frame_system::CheckTxVersion::<Runtime>::new(),
         frame_system::CheckGenesis::<Runtime>::new(),
@@ -270,13 +278,13 @@ where
         generic::SignedPayload::<RuntimeCallFor<Runtime>, SignedExtraFor<Runtime>>::from_raw(
             function,
             extra.clone(),
-            ((), 1, 0, genesis_block, current_block_hash, (), (), ()),
+            ((), (), 1, 0, genesis_block, current_block_hash, (), (), ()),
         ),
         extra,
     )
 }
 
-pub trait DomainRuntime {
+pub trait DomainRuntime: frame_support::pallet_prelude::TypeInfo + Debug {
     type Keyring: Copy;
     type AccountId: DeserializeOwned
         + Encode
@@ -355,6 +363,8 @@ where
     Runtime: frame_system::Config<Hash = H256>
         + pallet_transaction_payment::Config
         + DomainRuntime
+        + frame_support::pallet_prelude::TypeInfo
+        + Debug
         + Send
         + Sync,
     Runtime::RuntimeCall:
@@ -381,6 +391,8 @@ where
     Runtime: frame_system::Config<Hash = H256>
         + pallet_transaction_payment::Config
         + DomainRuntime
+        + frame_support::pallet_prelude::TypeInfo
+        + Debug
         + Send
         + Sync,
     Runtime::RuntimeCall:
