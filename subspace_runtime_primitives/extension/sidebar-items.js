@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Pre","Val"],"struct":["BalanceTransferCheckExtension","SmallOrderEd25519CheckExtension"],"trait":["BalanceTransferChecks","MaybeBalancesCall","WeightInfo"]};
