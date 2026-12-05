@@ -12,7 +12,7 @@ use crate::chiapos::table::{
 };
 #[cfg(feature = "alloc")]
 use crate::chiapos::table::{
-    bucket_size_upper_bound, calculate_left_targets, find_matches_in_buckets,
+    bucket_size_upper_bound, calculate_left_targets, find_matches_in_buckets, has_match,
 };
 #[cfg(feature = "alloc")]
 use alloc::collections::BTreeMap;
@@ -104,6 +104,32 @@ fn check_match(yl: usize, yr: usize) -> bool {
     }
 
     false
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_has_match() {
+    // Both parities of the left bucket, every possible `r` of the right bucket. Only the next
+    // bucket can contain matches, the previous, the same and the one after the next bucket are
+    // checked to never match.
+    for left_bucket_index in [1_usize, 2] {
+        for right_bucket_index in left_bucket_index - 1..=left_bucket_index + 2 {
+            for left_r in (0..usize::from(PARAM_BC)).step_by(997) {
+                let left_y = left_bucket_index * usize::from(PARAM_BC) + left_r;
+
+                for right_r in 0..usize::from(PARAM_BC) {
+                    let right_y = right_bucket_index * usize::from(PARAM_BC) + right_r;
+
+                    assert_eq!(
+                        has_match(Y::from(left_y as u32), Y::from(right_y as u32)),
+                        check_match(left_y, right_y),
+                        "left_y {left_y}, right_y {right_y}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // TODO: This test should be rewritten into something more readable, currently it is more or less

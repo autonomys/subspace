@@ -5,8 +5,9 @@
 extern crate std;
 
 use crate::chiapos::constants::PARAM_BC;
-use crate::chiapos::table::types::Position;
-use crate::chiapos::tables::TablesGeneric;
+use crate::chiapos::table::types::{Metadata, Position, X};
+use crate::chiapos::table::{compute_f1, compute_fn};
+use crate::chiapos::tables::{PROOF_SIZE, TablesGeneric};
 use crate::chiapos::{Tables, TablesCache};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -59,6 +60,40 @@ fn self_verification() {
                 "challenge index {challenge_index}"
             );
         }
+    }
+}
+
+/// A proof made of the same `x` repeated has identical `y`s on both sides of every match. Such
+/// `y`s are in the same bucket rather than adjacent ones, so these proofs must never be accepted,
+/// even for the challenge that their last `y` corresponds to.
+#[test]
+fn constant_proofs_are_rejected() {
+    let seed = [1; 32];
+
+    for x in 0..4096_u32 {
+        let metadata = Metadata::from(X::from(x));
+        let y = compute_f1::<K>(X::from(x), &seed);
+        let (y, metadata) = compute_fn::<K, 2, 1>(y, metadata, metadata);
+        let (y, metadata) = compute_fn::<K, 3, 2>(y, metadata, metadata);
+        let (y, metadata) = compute_fn::<K, 4, 3>(y, metadata, metadata);
+        let (y, metadata) = compute_fn::<K, 5, 4>(y, metadata, metadata);
+        let (y, metadata) = compute_fn::<K, 6, 5>(y, metadata, metadata);
+        let (y, _metadata) = compute_fn::<K, 7, 6>(y, metadata, metadata);
+
+        let mut proof = [0_u8; PROOF_SIZE::<K>];
+        for offset_in_bits in 0..usize::from(K) * 64 {
+            let bit_index = usize::from(K) - 1 - offset_in_bits % usize::from(K);
+            if (x >> bit_index) & 1 == 1 {
+                proof[offset_in_bits / u8::BITS as usize] |=
+                    0b1000_0000 >> (offset_in_bits % u8::BITS as usize);
+            }
+        }
+        let first_challenge_bytes = (y.first_k_bits() << (u32::BITS - u32::from(K))).to_be_bytes();
+
+        assert!(
+            !Tables::<K>::verify_only(&seed, first_challenge_bytes, &proof),
+            "x {x}"
+        );
     }
 }
 

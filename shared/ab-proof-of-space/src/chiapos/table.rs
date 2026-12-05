@@ -669,10 +669,19 @@ unsafe fn find_matches_in_buckets<'a>(
 }
 
 /// Simplified version of [`find_matches_in_buckets`] for verification purposes.
+///
+/// Table construction only ever matches `y`s from adjacent buckets, so the right `y` must be in the
+/// bucket that immediately follows the left one. Without this check, proofs whose halves are
+/// identical (like the same `x` repeated) would pass verification whenever `r` happens to match.
 #[cfg_attr(feature = "no-panic", no_panic::no_panic)]
 pub(super) fn has_match(left_y: Y, right_y: Y) -> bool {
     let left_bucket_index = u32::from(left_y) / u32::from(PARAM_BC);
-    let left_r = R::from((u32::from(left_y) - left_bucket_index * u32::from(PARAM_BC)) as u16);
+    let right_bucket_index = u32::from(right_y) / u32::from(PARAM_BC);
+    if right_bucket_index.checked_sub(left_bucket_index) != Some(1) {
+        return false;
+    }
+
+    let left_r = R::from((u32::from(left_y) % u32::from(PARAM_BC)) as u16);
     let right_r = R::from((u32::from(right_y) % u32::from(PARAM_BC)) as u16);
 
     LeftTargets::new(left_bucket_index % 2 == 1).contains(left_r, right_r)
