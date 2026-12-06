@@ -165,14 +165,15 @@ jobs:
           - os: macos-26
             target: aarch64-apple-darwin
             suffix: macos-aarch64-${{ github.ref_name }}
+            rustflags: '--cfg curve25519_dalek_backend="serial"'
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             suffix: windows-x86_64-skylake-${{ github.ref_name }}
-            rustflags: "-C target-cpu=skylake"
+            rustflags: '-C target-cpu=skylake --cfg curve25519_dalek_backend="serial"'
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             suffix: windows-x86_64-v2-${{ github.ref_name }}
-            rustflags: "-C target-cpu=x86-64-v2"
+            rustflags: '-C target-cpu=x86-64-v2 --cfg curve25519_dalek_backend="serial"'
       fail-fast: false
     runs-on: ${{ matrix.build.os }}
     permissions:

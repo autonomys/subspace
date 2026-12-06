@@ -78,6 +78,7 @@ RUN \
         *) export RUSTFLAGS="-C target-cpu=skylake" ;; \
       esac \
     ; fi && \
+    export RUSTFLAGS="$RUSTFLAGS --cfg curve25519_dalek_backend=\"serial\"" && \
     if [ $BUILDARCH != "amd64" ] && [ $TARGETARCH = "amd64" ]; then \
       export RUSTFLAGS="$RUSTFLAGS -C linker=x86_64-linux-gnu-gcc" \
     ; fi && \
