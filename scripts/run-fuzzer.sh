@@ -67,6 +67,9 @@ cd ./test/subspace-test-fuzzer
 rm -rf output
 
 # build binary
+# RUSTFLAGS replaces .cargo/config.toml and ziggy passes it to the child cargo build, so repeat
+# the serial-backend cfg and keep any value the caller already set. RUSTSEC-2026-0620.
+export RUSTFLAGS="${RUSTFLAGS:-} --cfg curve25519_dalek_backend=\"serial\""
 cargo ziggy build --release --no-honggfuzz
 
 BINARY="./target/afl/release/subspace-test-fuzzer"
