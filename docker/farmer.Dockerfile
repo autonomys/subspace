@@ -61,6 +61,8 @@ COPY . /code
 
 ARG TARGETVARIANT
 
+# TODO: Remove the curve25519-dalek serial backend cfg below once curve25519-dalek 4.x is no longer
+# in the dependency graph.
 RUN \
     if [ $BUILDARCH != "arm64" ] && [ $TARGETARCH = "arm64" ]; then \
       export RUSTFLAGS="$RUSTFLAGS -C linker=aarch64-linux-gnu-gcc" \

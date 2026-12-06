@@ -8,6 +8,7 @@ fn main() {
     rerun_if_git_head_changed();
 }
 
+// TODO: Remove once curve25519-dalek 4.x is no longer in the dependency graph.
 // RUSTSEC-2026-0620: curve25519-dalek 4.1.3's AVX-512 backend computes incorrect results and is
 // selected by default on x86_64. Its build script picks the backend from the
 // `curve25519_dalek_backend` cfg, which Cargo exposes to build scripts as `CARGO_CFG_*`.

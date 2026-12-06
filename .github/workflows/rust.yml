@@ -20,6 +20,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
   # Build smaller artifacts to avoid running out of space in CI and make it a bit faster
+  # TODO: Remove once curve25519-dalek 4.x is no longer in the dependency graph.
   # `--cfg curve25519_dalek_backend="serial"` is required by the release binaries' build scripts,
   # see RUSTSEC-2026-0620; `RUSTFLAGS` replaces `.cargo/config.toml`.
   RUSTFLAGS: -C strip=symbols --cfg curve25519_dalek_backend="serial"

@@ -162,6 +162,7 @@ jobs:
       # Shared with executables-sign so the two matrices cannot drift
       matrix: &executables-matrix
         build:
+          # TODO: Remove once curve25519-dalek 4.x is no longer in the dependency graph.
           - os: macos-26
             target: aarch64-apple-darwin
             suffix: macos-aarch64-${{ github.ref_name }}
