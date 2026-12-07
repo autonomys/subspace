@@ -22,13 +22,15 @@ use subspace_farmer::cluster::nats_client::NatsClient;
 use subspace_farmer::farm::plotted_pieces::PlottedPieces;
 use subspace_farmer::farmer_cache::{FarmerCache, FarmerCaches};
 use subspace_farmer::farmer_piece_getter::piece_validator::SegmentCommitmentPieceValidator;
-use subspace_farmer::farmer_piece_getter::{DsnCacheRetryPolicy, FarmerPieceGetter};
+use subspace_farmer::farmer_piece_getter::{
+    DsnCacheRetryPolicy, FarmerPieceGetter, PieceSourceCounts,
+};
 use subspace_farmer::node_client::NodeClient;
 use subspace_farmer::node_client::caching_proxy_node_client::CachingProxyNodeClient;
 use subspace_farmer::node_client::rpc_node_client::RpcNodeClient;
 use subspace_farmer::single_disk_farm::identity::Identity;
 use subspace_kzg::Kzg;
-use subspace_networking::utils::piece_provider::PieceProvider;
+use subspace_networking::utils::piece_provider::{PieceProvider, PieceValidator};
 use subspace_process::{AsyncJoinOnDrop, run_future_in_dedicated_thread};
 use tracing::{Instrument, info, info_span};
 
@@ -40,6 +42,8 @@ const GET_PIECE_INITIAL_INTERVAL: Duration = Duration::from_secs(5);
 const GET_PIECE_MAX_INTERVAL: Duration = Duration::from_secs(40);
 /// Multiplier on top of outgoing connections number for piece downloading purposes
 const PIECE_PROVIDER_MULTIPLIER: usize = 10;
+/// Interval for logging where pieces downloaded into farmer cache come from
+const PIECE_SOURCES_LOG_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Arguments for controller
 #[derive(Debug, Parser)]
@@ -202,9 +206,13 @@ pub(super) async fn controller(
                 },
             );
 
-            let fut = farmer_cache_worker
-                .run(piece_getter)
-                .instrument(info_span!("", %cache_group));
+            let fut = async move {
+                select! {
+                    _ = farmer_cache_worker.run(piece_getter.clone()).fuse() => {}
+                    _ = log_piece_sources(&piece_getter).fuse() => {}
+                }
+            }
+            .instrument(info_span!("", %cache_group));
 
             async move {
                 let fut =
@@ -368,4 +376,66 @@ pub(super) async fn controller(
 
         Ok(())
     }))
+}
+
+/// Periodically logs where pieces downloaded into farmer cache come from, while there is activity
+async fn log_piece_sources<PV, NC>(piece_getter: &FarmerPieceGetter<FarmIndex, PV, NC>)
+where
+    PV: PieceValidator + Send + 'static,
+    NC: NodeClient,
+{
+    let mut previous = piece_getter.stats();
+
+    loop {
+        tokio::time::sleep(PIECE_SOURCES_LOG_INTERVAL).await;
+
+        let stats = piece_getter.stats();
+        if stats.waiting == PieceSourceCounts::default() && stats == previous {
+            continue;
+        }
+
+        let obtained = PieceSourceCounts {
+            farmer_caches: stats
+                .obtained
+                .farmer_caches
+                .saturating_sub(previous.obtained.farmer_caches),
+            dsn_cache: stats
+                .obtained
+                .dsn_cache
+                .saturating_sub(previous.obtained.dsn_cache),
+            node: stats.obtained.node.saturating_sub(previous.obtained.node),
+            plots: stats.obtained.plots.saturating_sub(previous.obtained.plots),
+            dsn_archive: stats
+                .obtained
+                .dsn_archive
+                .saturating_sub(previous.obtained.dsn_archive),
+        };
+        info!(
+            "Piece cache sources, waiting now: {}",
+            format_piece_source_counts(&stats.waiting),
+        );
+        info!(
+            "Piece cache sources, obtained in last {}s: {}, not found: {}",
+            PIECE_SOURCES_LOG_INTERVAL.as_secs(),
+            format_piece_source_counts(&obtained),
+            stats.not_found.saturating_sub(previous.not_found),
+        );
+
+        previous = stats;
+    }
+}
+
+fn format_piece_source_counts(counts: &PieceSourceCounts) -> String {
+    let PieceSourceCounts {
+        farmer_caches,
+        dsn_cache,
+        node,
+        plots,
+        dsn_archive,
+    } = counts;
+
+    format!(
+        "farmer caches: {farmer_caches}, DSN cache: {dsn_cache}, node: {node}, plots: {plots}, \
+        DSN archive: {dsn_archive}"
+    )
 }
