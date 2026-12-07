@@ -52,7 +52,7 @@ bitvec = "1.1.1"
 blake2 = { version = "0.11.0", default-features = false }
 # TODO: Remove pin once rust-gpu supports the `raw_eq` intrinsic, 1.8.8 uses it via `Aligned64`
 #  array comparison and SPIR-V shader build fails to compile
-blake3 = { version = "=1.8.7", default-features = false }
+blake3 = { version = "=1.8.9", default-features = false }
 blst = "0.3.17"
 bytes = { version = "1.12.2", default-features = false }
 bytesize = "2.7.0"
@@ -108,7 +108,7 @@ fs2 = "0.4.3"
 fs4 = "1.1.0"
 futures = "0.3.34"
 futures-timer = "3.0.4"
-hash-db = { version = "0.16.0", default-features = false }
+hash-db = { version = "0.17.0", default-features = false }
 hex = { version = "0.4.3", default-features = false }
 hex-literal = "1.1.0"
 hwlocality = "1.0.0-alpha.13"
@@ -120,7 +120,7 @@ libp2p-swarm-test = { version = "0.7.0", git = "https://github.com/autonomys/rus
 libsecp256k1 = "0.7.2"
 log = { version = "0.4.35", default-features = false }
 memmap2 = "0.9.12"
-memory-db = { version = "0.34.0", default-features = false }
+memory-db = { version = "0.35.0", default-features = false }
 mimalloc = "0.1.52"
 mmr-gadget = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394" }
 mmr-rpc = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394" }
@@ -310,7 +310,7 @@ tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = "0.3.23"
 transparent-wrapper = { version = "0.1.0", features = ["const-trait"] }
 transporter-precompile = { version = "0.1.0", path = "domains/evm-precompiles/transporter", default-features = false }
-trie-db = { version = "0.32.0", default-features = false }
+trie-db = { version = "0.33.0", default-features = false }
 triomphe = { version = "0.1.17", default-features = false }
 uint = { version = "0.10.2", default-features = false }
 ulid = "3.0.0"
