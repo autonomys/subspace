@@ -316,7 +316,7 @@ uint = { version = "0.10.2", default-features = false }
 ulid = "3.0.0"
 unsigned-varint = "0.8.0"
 void = "1.0.2"
-wgpu = { version = "30.0.2", default-features = false, features = ["metal", "parking_lot", "spirv", "std", "vulkan"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["metal", "spirv", "std", "vulkan"] }
 x509-parser = "0.18.1"
 zeroize = "1.9.2"
 ziggy = { version = "1.7.3", default-features = false }

@@ -660,7 +660,7 @@ impl GpuRecordsEncoderInstance {
         let submission_index = self.queue.submit([encoder.finish()]);
 
         self.device.poll(PollType::Wait {
-            submission_index: Some(submission_index),
+            submission_index,
             timeout: None,
         })?;
 
