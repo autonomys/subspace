@@ -11,8 +11,8 @@ use crate::shader::find_matches_and_compute_f7::{NUM_ELEMENTS_PER_S_BUCKET, Proo
 use crate::shader::types::{Position, PositionExt};
 use core::mem::MaybeUninit;
 use spirv_std_nightly::arch::{
-    atomic_or, subgroup_ballot, subgroup_memory_barrier, subgroup_shuffle, subgroup_u_min,
-    workgroup_memory_barrier_with_group_sync,
+    atomic_or, subgroup_ballot, subgroup_ballot_find_lsb, subgroup_memory_barrier,
+    subgroup_shuffle, subgroup_u_min, workgroup_memory_barrier_with_group_sync,
 };
 use spirv_std_nightly::glam::UVec3;
 use spirv_std_nightly::memory::{Scope, Semantics};
@@ -101,39 +101,24 @@ fn find_local_proof_targets<const SUBGROUP_SIZE: u32>(
         let bucket_size = subgroup_shuffle(local_bucket_size, local_bucket_id);
         let bucket = &buckets[bucket_id];
 
-        // TODO: Can't use the struct due to this issue in Naga:
-        //  https://github.com/gfx-rs/wgpu/issues/8389#issuecomment-3430788603
-        // let mut local_min = ProofTargets {
-        //     absolute_position: u32::MAX,
-        //     positions: [Position::SENTINEL; 2],
-        // };
-        let mut local_min_absolute_position = [u32::MAX];
-        let mut local_min_positions = [Position::SENTINEL; 2];
+        let mut local_min = ProofTargets {
+            absolute_position: u32::MAX,
+            positions: [Position::SENTINEL; 2],
+        };
 
         for index in (subgroup_local_invocation_id..bucket_size).step_by(SUBGROUP_SIZE as usize) {
             let proof_targets = bucket[index as usize];
-            if proof_targets.absolute_position < local_min_absolute_position[0] {
-                local_min_absolute_position[0] = proof_targets.absolute_position;
-                local_min_positions = proof_targets.positions;
+            if proof_targets.absolute_position < local_min.absolute_position {
+                local_min.absolute_position = proof_targets.absolute_position;
+                local_min.positions = proof_targets.positions;
             }
         }
 
-        let min_absolute_position = subgroup_u_min(local_min_absolute_position[0]);
+        let min_absolute_position = subgroup_u_min(local_min.absolute_position);
         let source_lane_mask =
-            subgroup_ballot(local_min_absolute_position[0] == min_absolute_position);
-        // TODO: This intrinsic is not supported by `wgpu` yet:
-        //  https://github.com/gfx-rs/wgpu/issues/8403
-        // let source_lane = subgroup_ballot_find_lsb(source_lane_mask);
-        let source_lane_mask = source_lane_mask.to_array();
-        let mut source_lane = u32::MAX;
-        for i in 0..SUBGROUP_SIZE.div_ceil(u32::BITS) {
-            let word = source_lane_mask[i as usize];
-            if word != 0 {
-                source_lane = word.trailing_zeros() + i * u32::BITS;
-                break;
-            }
-        }
-        let local_min = subgroup_shuffle(local_min_positions, source_lane);
+            subgroup_ballot(local_min.absolute_position == min_absolute_position);
+        let source_lane = subgroup_ballot_find_lsb(source_lane_mask);
+        let local_min = subgroup_shuffle(local_min.positions, source_lane);
 
         if subgroup_local_invocation_id == local_bucket_id {
             min = local_min;
