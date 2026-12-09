@@ -33,7 +33,7 @@ ab-blake3 = "0.2.0"
 ab-chacha8 = "0.1.1"
 ab-proof-of-space = { path = "shared/ab-proof-of-space", default-features = false }
 ab-proof-of-space-gpu = { path = "shared/ab-proof-of-space-gpu", default-features = false }
-actix-web = { version = "4.20.0", default-features = false }
+actix-web = { version = "4.22.0", default-features = false }
 aes = "0.9.4"
 anyhow = "1.0.105"
 array-reshape = { version = "0.2.0", features = ["const-trait"] }
@@ -44,23 +44,20 @@ async-oneshot = "0.5.9"
 async-trait = "0.1.92"
 auto-id-domain-runtime = { version = "0.1.0", path = "domains/runtime/auto-id" }
 auto-id-domain-test-runtime = { version = "0.1.0", path = "domains/test/runtime/auto-id" }
-backon = { version = "1.6.0", default-features = false }
+backon = { version = "1.7.0", default-features = false }
 base58 = "0.2.0"
 bincode = { version = "2.0.1" }
 bip39 = "3.0.0"
 bitvec = "1.1.1"
 blake2 = { version = "0.11.0", default-features = false }
-# TODO: Remove pin once rust-gpu supports the `raw_eq` intrinsic, 1.8.8 uses it via `Aligned64`
-#  array comparison and SPIR-V shader build fails to compile
-blake3 = { version = "=1.8.7", default-features = false }
+blake3 = { version = "1.8.9", default-features = false }
 blst = "0.3.17"
 bytes = { version = "1.12.2", default-features = false }
 bytesize = "2.7.0"
-cargo-gpu-install = "0.11.0"
-cc = "1.12.0"
+cargo-gpu-install = { version = "0.11.0", git = "https://github.com/Rust-GPU/rust-gpu", rev = "e61adfb72eb748dc15bf349872783b1cedc322e5" }
 chacha20 = { version = "0.10.2", default-features = false }
 clap = "4.6.10"
-console = "0.16.6"
+console = "0.16.8"
 core_affinity = "0.8.3"
 cpufeatures = "0.3.1"
 criterion = { version = "0.8.2", default-features = false }
@@ -80,7 +77,7 @@ domain-service = { version = "0.1.0", path = "domains/service" }
 domain-test-primitives = { version = "0.1.0", path = "domains/test/primitives", default-features = false }
 domain-test-service = { version = "0.1.0", path = "domains/test/service" }
 domain-test-utils = { version = "0.1.0", path = "domains/test/utils" }
-env_logger = "0.11.12"
+env_logger = "0.11.13"
 ethereum = { version = "0.18.2", default-features = false, features = ["with-scale"] }
 event-listener = "5.4.2"
 event-listener-primitives = "2.0.3"
@@ -105,7 +102,7 @@ frame-system = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece
 frame-system-benchmarking = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
 frame-system-rpc-runtime-api = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
 fs2 = "0.4.3"
-fs4 = "1.1.0"
+fs4 = "1.1.1"
 futures = "0.3.34"
 futures-timer = "3.0.4"
 hash-db = { version = "0.16.0", default-features = false }
@@ -171,7 +168,7 @@ precompile-utils = { version = "0.1.0", git = "https://github.com/autonomys/fron
 prometheus = { version = "0.13.4", default-features = false }
 prometheus-client = "0.25.2"
 prop-test = "0.1.1"
-rand = { version = "0.10.3", default-features = false }
+rand = { version = "0.10.5", default-features = false }
 rand_chacha = { version = "0.10.0", default-features = false }
 rand_core = "0.10.1"
 rayon = "1.12.0"
@@ -218,12 +215,12 @@ sc-transaction-pool-api = { git = "https://github.com/autonomys/polkadot-sdk", r
 sc-utils = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394" }
 scale-info = { version = "2.11.6", default-features = false }
 schnellru = "0.2.4"
-schnorrkel = { version = "0.11.5", default-features = false }
+schnorrkel = { version = "0.11.6", default-features = false }
 seq-macro = "0.3.6"
-serde = { version = "1.0.229", default-features = false }
+serde = { version = "1.0.230", default-features = false }
 serde-big-array = "0.5.1"
-serde_json = "1.0.154"
-sha2 = { version = "0.11.2", default-features = false }
+serde_json = "1.0.157"
+sha2 = { version = "0.11.3", default-features = false }
 sp-api = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
 sp-application-crypto = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
 sp-arithmetic = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
@@ -268,7 +265,7 @@ sp-trie = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11
 sp-version = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
 sp-weights = { git = "https://github.com/autonomys/polkadot-sdk", rev = "c2ece7ab11f8245193c3fe4c398e192e096e5394", default-features = false }
 spin = "0.12.3"
-spirv-std-nightly = "0.11.1"
+spirv-std-nightly = { version = "0.11.1", git = "https://github.com/Rust-GPU/rust-gpu", rev = "e61adfb72eb748dc15bf349872783b1cedc322e5" }
 ss58-registry = "1.51.0"
 static_assertions = "1.1.0"
 strum_macros = "0.28.0"
@@ -455,3 +452,5 @@ substrate-bip39 = "=0.6.0"
 # Patch away `libp2p-identity` in our dependency tree with the git version.
 # For details see: https://github.com/subspace/rust-libp2p/blob/399c4c7fcba821a7bac2663e090a7b155b08ebe1/Cargo.toml#L140-L145
 libp2p-identity = { git = "https://github.com/autonomys/rust-libp2p", rev = "5914c8763c6073b31208ca343a4da779c90e481f" }
+# TODO: Switch to 0.11.6+ once released
+schnorrkel = { git = "https://github.com/paritytech/schnorrkel", rev = "322b17595e7798485a1b5a9a83d9ca69bd41b2ed" }
