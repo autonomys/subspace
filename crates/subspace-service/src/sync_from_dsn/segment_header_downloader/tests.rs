@@ -1,4 +1,5 @@
 use crate::sync_from_dsn::segment_header_downloader::SegmentHeaderDownloader;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subspace_core_primitives::segments::{
@@ -10,6 +11,7 @@ use subspace_networking::libp2p::multiaddr::Protocol;
 use subspace_networking::protocols::request_response::handlers::segment_header::{
     SegmentHeaderBySegmentIndexesRequestHandler, SegmentHeaderRequest, SegmentHeaderResponse,
 };
+use subspace_networking::protocols::request_response::request_response_factory::RequestHandler;
 use subspace_networking::{Config, KademliaMode, Node, construct};
 
 fn header(index: u64, previous: Option<SegmentHeader>) -> SegmentHeader {
@@ -24,34 +26,42 @@ fn header(index: u64, previous: Option<SegmentHeader>) -> SegmentHeader {
     }
 }
 
-async fn peer(history: Vec<SegmentHeader>) -> (Node, Multiaddr) {
-    let handler = SegmentHeaderBySegmentIndexesRequestHandler::create(move |_, request| {
-        let history = history.clone();
-        async move {
-            let segment_headers = match request {
-                SegmentHeaderRequest::LastSegmentHeaders { limit } => {
-                    let mut headers = history
-                        .iter()
-                        .rev()
-                        .take(limit as usize)
-                        .copied()
-                        .collect::<Vec<_>>();
-                    headers.reverse();
-                    headers
-                }
-                SegmentHeaderRequest::SegmentIndexes { segment_indexes } => segment_indexes
-                    .iter()
-                    .filter_map(|index| {
-                        history
-                            .iter()
-                            .find(|header| header.segment_index() == *index)
-                    })
-                    .copied()
-                    .collect(),
-            };
-            Some(SegmentHeaderResponse { segment_headers })
+fn response(history: &[SegmentHeader], request: SegmentHeaderRequest) -> SegmentHeaderResponse {
+    let segment_headers = match request {
+        SegmentHeaderRequest::LastSegmentHeaders { limit } => {
+            let mut headers = history
+                .iter()
+                .rev()
+                .take(limit as usize)
+                .copied()
+                .collect::<Vec<_>>();
+            headers.reverse();
+            headers
         }
-    });
+        SegmentHeaderRequest::SegmentIndexes { segment_indexes } => segment_indexes
+            .iter()
+            .filter_map(|index| {
+                history
+                    .iter()
+                    .find(|header| header.segment_index() == *index)
+            })
+            .copied()
+            .collect(),
+    };
+    SegmentHeaderResponse { segment_headers }
+}
+
+async fn peer(history: Vec<SegmentHeader>) -> (Node, Multiaddr) {
+    peer_with_handler(SegmentHeaderBySegmentIndexesRequestHandler::create(
+        move |_, request| {
+            let response = response(&history, request);
+            async move { Some(response) }
+        },
+    ))
+    .await
+}
+
+async fn peer_with_handler(handler: Box<dyn RequestHandler>) -> (Node, Multiaddr) {
     let config = Config {
         listen_on: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         allow_non_global_addresses_in_dht: true,
@@ -77,6 +87,33 @@ async fn peer(history: Vec<SegmentHeader>) -> (Node, Multiaddr) {
     (node, address)
 }
 
+async fn connected_client(addresses: Vec<Multiaddr>) -> Node {
+    let peers_count = addresses.len();
+    let config = Config {
+        allow_non_global_addresses_in_dht: true,
+        reserved_peers: addresses.clone(),
+        bootstrap_addresses: addresses,
+        request_response_protocols: vec![SegmentHeaderBySegmentIndexesRequestHandler::create(
+            |_, _| async { None },
+        )],
+        ..Config::default()
+    };
+    let (node, mut runner) = construct(config).unwrap();
+    tokio::spawn(async move { runner.run().await });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if node.connected_peers().await.unwrap().len() >= peers_count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("local DSN peers did not connect");
+
+    node
+}
+
 #[tokio::test]
 async fn segment_header_regression() {
     // Make an ordinary cargo test run exercise the security regression.
@@ -100,27 +137,7 @@ async fn segment_header_regression() {
         peers.push(node);
         addresses.push(address);
     }
-    let config = Config {
-        allow_non_global_addresses_in_dht: true,
-        reserved_peers: addresses.clone(),
-        bootstrap_addresses: addresses,
-        request_response_protocols: vec![SegmentHeaderBySegmentIndexesRequestHandler::create(
-            |_, _| async { None },
-        )],
-        ..Config::default()
-    };
-    let (node, mut runner) = construct(config).unwrap();
-    tokio::spawn(async move { runner.run().await });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if node.connected_peers().await.unwrap().len() >= peers.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("local DSN peers did not connect");
+    let node = connected_client(addresses).await;
 
     let downloader = SegmentHeaderDownloader::new(&node);
     if case.starts_with("majority_") {
@@ -148,6 +165,55 @@ async fn segment_header_regression() {
             let _: Box<_> = result.expect_err("huge index must be rejected by patched downloader");
         }
     }
+}
+
+#[tokio::test]
+async fn segment_headers_are_downloaded_from_another_peer_after_a_mismatching_batch() {
+    let mut history = Vec::new();
+    for index in 0..=3 {
+        history.push(header(index, history.last().copied()));
+    }
+    // Whichever peer answers the first batch request returns a header that doesn't match the hash
+    // of the previous segment header
+    let first_batch_answered = Arc::new(AtomicBool::new(false));
+
+    let mut addresses = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let history = history.clone();
+        let first_batch_answered = Arc::clone(&first_batch_answered);
+        let (node, address) = peer_with_handler(
+            SegmentHeaderBySegmentIndexesRequestHandler::create(move |_, request| {
+                let is_batch = matches!(request, SegmentHeaderRequest::SegmentIndexes { .. });
+                let mut response = response(&history, request);
+                if is_batch && !first_batch_answered.swap(true, Ordering::SeqCst) {
+                    for segment_header in &mut response.segment_headers {
+                        let SegmentHeader::V0 {
+                            last_archived_block,
+                            ..
+                        } = segment_header;
+                        last_archived_block.number += 1;
+                    }
+                }
+                async move { Some(response) }
+            }),
+        )
+        .await;
+        peers.push(node);
+        addresses.push(address);
+    }
+    let node = connected_client(addresses).await;
+
+    let downloaded_segment_headers = tokio::time::timeout(
+        Duration::from_secs(60),
+        SegmentHeaderDownloader::new(&node).get_segment_headers(&history[0]),
+    )
+    .await
+    .expect("downloader timed out")
+    .unwrap();
+
+    assert!(first_batch_answered.load(Ordering::SeqCst));
+    assert_eq!(downloaded_segment_headers, history[1..]);
 }
 
 #[tokio::test]

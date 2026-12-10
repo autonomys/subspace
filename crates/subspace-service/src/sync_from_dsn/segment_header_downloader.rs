@@ -12,7 +12,7 @@ use subspace_networking::libp2p::PeerId;
 use subspace_networking::protocols::request_response::handlers::segment_header::{
     SegmentHeaderRequest, SegmentHeaderResponse,
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, trace, warn};
 
 const SEGMENT_HEADER_NUMBER_PER_REQUEST: u64 = 1000;
 /// Initial number of peers to query for last segment header.
@@ -180,31 +180,31 @@ impl SegmentHeaderDownloader {
                     );
 
                     let _ = self.dsn_node.ban_peer(peer_id).await;
+
+                    continue 'new_peer;
                 }
 
                 for segment_header in segment_headers {
                     if segment_header.hash() != segment_to_download_to.prev_segment_header_hash() {
-                        error!(
+                        warn!(
                             %peer_id,
                             %segment_headers_batch_retry,
                             segment_index = %segment_to_download_to.segment_index() - SegmentIndex::ONE,
                             actual_hash = ?segment_header.hash(),
                             expected_hash = ?segment_to_download_to.prev_segment_header_hash(),
                             "Segment header hash doesn't match expected hash of the previous \
-                            segment"
+                            segment, trying another peer"
                         );
 
-                        return Err(
-                            "Segment header hash doesn't match expected hash of the previous \
-                            segment"
-                                .into(),
-                        );
+                        continue 'new_peer;
                     }
 
                     segment_to_download_to = segment_header;
                     new_segment_headers.push(segment_header);
                 }
             }
+
+            break;
         }
 
         new_segment_headers.reverse();
