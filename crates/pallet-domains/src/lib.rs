@@ -27,7 +27,7 @@ pub mod weights;
 
 extern crate alloc;
 
-use crate::block_tree::{Error as BlockTreeError, verify_execution_receipt};
+use crate::block_tree::{Error as BlockTreeError, does_receipt_exists, verify_execution_receipt};
 use crate::bundle_storage_fund::{charge_bundle_storage_fee, storage_fund_account};
 use crate::domain_registry::{DomainConfig, Error as DomainRegistryError};
 use crate::runtime_registry::into_complete_raw_genesis;
@@ -244,7 +244,7 @@ mod pallet {
     use crate::MAX_NOMINATORS_TO_SLASH;
     use crate::block_tree::{
         AcceptedReceiptType, BlockTreeNode, Error as BlockTreeError, ReceiptType,
-        execution_receipt_type, process_execution_receipt, prune_receipt,
+        does_receipt_exists, execution_receipt_type, process_execution_receipt, prune_receipt,
     };
     use crate::bundle_storage_fund::Error as BundleStorageFundError;
     #[cfg(not(feature = "runtime-benchmarks"))]
@@ -895,6 +895,11 @@ mod pallet {
         /// The targeted bad receipt not found which may already pruned by other
         /// fraud proof or the fraud proof is submitted to the wrong fork.
         BadReceiptNotFound,
+        /// The targeted bad receipt is not the receipt stored for the claimed domain at that
+        /// block number.
+        BadReceiptNotOfDomain,
+        /// The targeted bad receipt is already confirmed and can no longer be challenged.
+        BadReceiptAlreadyConfirmed,
         /// The genesis receipt is unchallengeable.
         ChallengingGenesisReceipt,
         /// The descendants of the fraudulent ER is not pruned
@@ -1426,6 +1431,16 @@ mod pallet {
                 head_receipt_number >= bad_receipt_number,
                 Error::<T>::from(FraudProofError::BadReceiptNotFound),
             );
+            // The receipt must be the one stored for this domain at that block number, and still be
+            // unconfirmed.
+            ensure!(
+                does_receipt_exists::<T>(domain_id, bad_receipt_number, bad_receipt_hash),
+                Error::<T>::from(FraudProofError::BadReceiptNotOfDomain),
+            );
+            ensure!(
+                bad_receipt_number > Self::latest_confirmed_domain_block_number(domain_id),
+                Error::<T>::from(FraudProofError::BadReceiptAlreadyConfirmed),
+            );
 
             // Prune the bad ER and slash the submitter, the descendants of the bad ER (i.e. all ERs in
             // `[bad_receipt_number + 1..head_receipt_number]` ) and the corresponding submitter will be
@@ -1803,8 +1818,18 @@ mod pallet {
                 head_receipt_number >= bad_receipt_number,
                 Error::<T>::from(FraudProofError::BadReceiptNotFound),
             );
+            // The receipt must be the one stored for this domain at that block number, and still be
+            // unconfirmed.
+            ensure!(
+                does_receipt_exists::<T>(domain_id, bad_receipt_number, bad_receipt_hash),
+                Error::<T>::from(FraudProofError::BadReceiptNotOfDomain),
+            );
+            ensure!(
+                bad_receipt_number > Self::latest_confirmed_domain_block_number(domain_id),
+                Error::<T>::from(FraudProofError::BadReceiptAlreadyConfirmed),
+            );
 
-            let mut actual_weight = T::DbWeight::get().reads(3);
+            let mut actual_weight = T::DbWeight::get().reads(5);
 
             // prune the bad ER
             let BlockTreeNode {
@@ -2614,6 +2639,18 @@ impl<T: Config> Pallet<T> {
             FraudProofError::ChallengingGenesisReceipt
         );
 
+        // The receipt must be the one stored for this domain at that block number, and still be
+        // unconfirmed.
+        ensure!(
+            does_receipt_exists::<T>(domain_id, bad_receipt_domain_block_number, bad_receipt_hash,),
+            FraudProofError::BadReceiptNotOfDomain
+        );
+
+        ensure!(
+            bad_receipt_domain_block_number > Self::latest_confirmed_domain_block_number(domain_id),
+            FraudProofError::BadReceiptAlreadyConfirmed
+        );
+
         ensure!(
             !Self::is_bad_er_pending_to_prune(domain_id, bad_receipt_domain_block_number),
             FraudProofError::BadReceiptAlreadyReported,
@@ -3152,7 +3189,7 @@ impl<T: Config> Pallet<T> {
 
     pub fn max_prune_domain_execution_receipt() -> Weight {
         T::WeightInfo::handle_bad_receipt(MAX_BUNDLE_PER_BLOCK)
-            .saturating_add(T::DbWeight::get().reads_writes(3, 1))
+            .saturating_add(T::DbWeight::get().reads_writes(5, 1))
     }
 
     fn actual_epoch_transition_weight(epoch_transition_res: EpochTransitionResult) -> Weight {
