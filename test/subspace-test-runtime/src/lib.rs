@@ -666,7 +666,7 @@ parameter_types! {
 pub struct MmrProofVerifier;
 
 impl sp_subspace_mmr::MmrProofVerifier<mmr::Hash, NumberFor<Block>, Hash> for MmrProofVerifier {
-    fn verify_proof_and_extract_leaf(
+    fn verify_bound_proof_and_extract_leaf(
         mmr_leaf_proof: ConsensusChainMmrLeafProof<NumberFor<Block>, Hash, mmr::Hash>,
     ) -> Option<mmr::Leaf> {
         let mmr_root = SubspaceMmr::mmr_root_hash(mmr_leaf_proof.consensus_block_number)?;
@@ -683,16 +683,16 @@ impl sp_subspace_mmr::MmrProofVerifier<mmr::Hash, NumberFor<Block>, Hash> for Mm
             ..
         } = mmr_leaf_proof;
 
+        // Hash the re-encoded leaf, as the domain runtimes do.
+        let leaf: mmr::Leaf = opaque_mmr_leaf.into_opaque_leaf().try_decode()?;
+        let canonical_leaf = EncodableOpaqueLeaf::from_leaf(&leaf);
+
         pallet_mmr::verify_leaves_proof::<mmr::Hashing, _>(
             mmr_root,
-            vec![mmr::DataOrHash::Data(
-                EncodableOpaqueLeaf(opaque_mmr_leaf.0.clone()).into_opaque_leaf(),
-            )],
+            vec![mmr::DataOrHash::Data(canonical_leaf.into_opaque_leaf())],
             proof,
         )
         .ok()?;
-
-        let leaf: mmr::Leaf = opaque_mmr_leaf.into_opaque_leaf().try_decode()?;
 
         Some(leaf)
     }

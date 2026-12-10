@@ -570,7 +570,7 @@ type MmrHash = <Keccak256 as sp_runtime::traits::Hash>::Output;
 pub struct MmrProofVerifier;
 
 impl sp_subspace_mmr::MmrProofVerifier<MmrHash, NumberFor<Block>, Hash> for MmrProofVerifier {
-    fn verify_proof_and_extract_leaf(
+    fn verify_bound_proof_and_extract_leaf(
         mmr_leaf_proof: ConsensusChainMmrLeafProof<NumberFor<Block>, Hash, MmrHash>,
     ) -> Option<MmrLeaf<ConsensusBlockNumber, ConsensusBlockHash>> {
         let ConsensusChainMmrLeafProof {
@@ -1000,22 +1000,23 @@ impl fp_rpc::ConvertTransaction<opaque::UncheckedExtrinsic> for TransactionConve
     }
 }
 
+fn is_xdm_proof_valid(
+    xdm_mmr_proof: &ConsensusChainMmrLeafProof<ConsensusBlockNumber, ConsensusBlockHash, MmrHash>,
+) -> bool {
+    <MmrProofVerifier as sp_subspace_mmr::MmrProofVerifier<
+        MmrHash,
+        NumberFor<Block>,
+        Hash,
+    >>::verify_proof_and_extract_leaf(xdm_mmr_proof.clone())
+    .is_some()
+}
+
 fn is_xdm_mmr_proof_valid(ext: &ExtrinsicFor<Block>) -> Option<bool> {
     match &ext.0.function {
         RuntimeCall::Messenger(pallet_messenger::Call::relay_message { msg })
         | RuntimeCall::Messenger(pallet_messenger::Call::relay_message_response { msg }) => {
-            let ConsensusChainMmrLeafProof {
-                consensus_block_number,
-                opaque_mmr_leaf,
-                proof,
-                ..
-            } = msg.proof.consensus_mmr_proof();
-
-            if !is_consensus_block_finalized(consensus_block_number) {
-                return Some(false);
-            }
-
-            Some(verify_mmr_proof(vec![opaque_mmr_leaf], proof.encode()))
+            let xdm_mmr_proof = msg.proof.consensus_mmr_proof();
+            Some(is_xdm_proof_valid(&xdm_mmr_proof))
         }
         _ => None,
     }
@@ -2004,5 +2005,35 @@ impl_runtime_apis! {
         fn preset_names() -> Vec<sp_genesis_builder::PresetId> {
             vec![]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConsensusBlockHash, ConsensusBlockNumber, ConsensusChainMmrLeafProof, EncodableOpaqueLeaf,
+        MmrHash, is_xdm_proof_valid,
+    };
+    use sp_mmr_primitives::LeafProof;
+
+    #[test]
+    fn unbound_xdm_claim_is_rejected_without_verifying() {
+        let xdm_mmr_proof: ConsensusChainMmrLeafProof<
+            ConsensusBlockNumber,
+            ConsensusBlockHash,
+            MmrHash,
+        > = ConsensusChainMmrLeafProof {
+            consensus_block_number: 4,
+            consensus_block_hash: Default::default(),
+            opaque_mmr_leaf: EncodableOpaqueLeaf(Vec::new()),
+            proof: LeafProof {
+                leaf_indices: Vec::new(),
+                leaf_count: 16,
+                items: Vec::new(),
+            },
+        };
+        // The claim is not bound to the proof's leaf count, so the verifier rejects it before
+        // reaching the host functions.
+        assert!(!is_xdm_proof_valid(&xdm_mmr_proof));
     }
 }

@@ -31,7 +31,7 @@ use sp_domains::extrinsics::deduplicate_and_shuffle_extrinsics;
 use sp_domains::{DomainId, DomainsApi, ExtrinsicDigest, HeaderHashingFor, ReceiptValidity};
 use sp_messenger::MessengerApi;
 use sp_mmr_primitives::MmrApi;
-use sp_runtime::traits::{Block as BlockT, Hash as HashT, NumberFor};
+use sp_runtime::traits::{Block as BlockT, Hash as HashT, NumberFor, UniqueSaturatedInto, Zero};
 use sp_state_machine::LayoutV1;
 use sp_state_machine::backend::AsTrieBackend;
 use sp_subspace_mmr::ConsensusChainMmrLeafProof;
@@ -42,6 +42,19 @@ use subspace_core_primitives::{Randomness, U256};
 use subspace_runtime_primitives::{Balance, ExtrinsicFor};
 
 type DomainBlockElements<CBlock> = (Vec<ExtrinsicFor<CBlock>>, Randomness);
+
+/// Whether the claimed consensus block number of an XDM proof is bound to its leaf count and does
+/// not come after the consensus block the proof is verified at.
+fn is_xdm_claim_valid<CBlockNumber, CBlockHash, MmrHash>(
+    xdm_mmr_proof: &ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash>,
+    at_consensus_number: CBlockNumber,
+) -> bool
+where
+    CBlockNumber: Copy + UniqueSaturatedInto<u64> + Zero + PartialOrd,
+{
+    xdm_mmr_proof.has_bound_consensus_block_number()
+        && xdm_mmr_proof.consensus_block_number <= at_consensus_number
+}
 
 /// A wrapper indicating a valid bundle contents, or an invalid bundle reason.
 enum BundleValidity<Extrinsic> {
@@ -371,9 +384,26 @@ where
             extrinsics.truncate(index as usize);
         }
 
+        let at_consensus_number = self
+            .consensus_client
+            .number(at_consensus_hash)?
+            .ok_or_else(|| {
+                sp_blockchain::Error::Backend(format!(
+                    "Header of consensus block {at_consensus_hash:?} is unavailable"
+                ))
+            })?;
         let batch_xdm_mmr_proof =
             stateless_runtime_api.batch_extract_native_xdm_mmr_proof(&extrinsics)?;
         for (index, xdm_mmr_proof) in batch_xdm_mmr_proof {
+            // The consensus chain stores the MMR root the proof verifies against under the
+            // consensus block number equal to the proof's leaf count, and the proof cannot be
+            // generated at a consensus block after the block it is verified at.
+            if !is_xdm_claim_valid(&xdm_mmr_proof, at_consensus_number) {
+                maybe_invalid_bundle_type.replace(InvalidBundleType::InvalidXDM(index));
+                extrinsics.truncate(index as usize);
+                break;
+            }
+
             let ConsensusChainMmrLeafProof {
                 opaque_mmr_leaf,
                 proof,
@@ -426,10 +456,42 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::is_xdm_claim_valid;
+    use sp_core::H256;
     use sp_domains::extrinsics::shuffle_extrinsics;
     use sp_keyring::sr25519::Keyring;
+    use sp_mmr_primitives::{EncodableOpaqueLeaf, LeafProof};
     use sp_runtime::traits::{BlakeTwo256, Hash as HashT};
+    use sp_subspace_mmr::ConsensusChainMmrLeafProof;
     use subspace_core_primitives::Randomness;
+
+    fn xdm_claim(
+        consensus_block_number: u32,
+        leaf_count: u64,
+    ) -> ConsensusChainMmrLeafProof<u32, H256, H256> {
+        ConsensusChainMmrLeafProof {
+            consensus_block_number,
+            consensus_block_hash: H256::default(),
+            opaque_mmr_leaf: EncodableOpaqueLeaf(Vec::new()),
+            proof: LeafProof {
+                leaf_indices: Vec::new(),
+                leaf_count,
+                items: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn xdm_claim_must_be_bound_and_within_the_verified_block() {
+        assert!(is_xdm_claim_valid(&xdm_claim(16, 16), 16));
+        assert!(is_xdm_claim_valid(&xdm_claim(16, 16), 17));
+        // Nonzero mismatch, block zero, and an extreme unbound claim.
+        assert!(!is_xdm_claim_valid(&xdm_claim(4, 16), 16));
+        assert!(!is_xdm_claim_valid(&xdm_claim(0, 16), 16));
+        assert!(!is_xdm_claim_valid(&xdm_claim(u32::MAX, 16), u32::MAX));
+        // Bound but generated after the block it is verified at.
+        assert!(!is_xdm_claim_valid(&xdm_claim(17, 17), 16));
+    }
 
     #[test]
     fn shuffle_extrinsics_should_work() {

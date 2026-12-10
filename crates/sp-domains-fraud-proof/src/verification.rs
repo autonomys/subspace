@@ -804,18 +804,13 @@ where
             )
             .ok_or(VerificationError::FailedToGetExtractXdmMmrProof)?;
 
-            let (mmr_root_proof, consensus_chain_mmr_leaf_proof) = match maybe_xdm_mmr_proof {
-                Some(encoded_xdm_mmr_proof) => {
-                    let consensus_chain_mmr_leaf_proof: ConsensusChainMmrLeafProof<
-                        NumberFor<CBlock>,
-                        CBlock::Hash,
-                        MmrHash,
-                    > = Decode::decode(&mut encoded_xdm_mmr_proof.as_ref())
-                        .map_err(|_| VerificationError::FailedToDecodeXdmMmrProof)?;
-                    let mmr_root_proof = maybe_mmr_root_proof
-                        .ok_or(VerificationError::UnexpectedInvalidBundleProofData)?;
-                    (mmr_root_proof, consensus_chain_mmr_leaf_proof)
-                }
+            let consensus_chain_mmr_leaf_proof: ConsensusChainMmrLeafProof<
+                NumberFor<CBlock>,
+                CBlock::Hash,
+                MmrHash,
+            > = match maybe_xdm_mmr_proof {
+                Some(encoded_xdm_mmr_proof) => Decode::decode(&mut encoded_xdm_mmr_proof.as_ref())
+                    .map_err(|_| VerificationError::FailedToDecodeXdmMmrProof)?,
                 None => {
                     // `None` means this is not an XDM, so for this fraud proof to be valid:
                     // it has to prove that the invalid bundle is wrong, and
@@ -828,25 +823,38 @@ where
                 }
             };
 
-            let mmr_root = {
+            let claimed_consensus_block_number =
+                consensus_chain_mmr_leaf_proof.consensus_block_number;
+
+            // The consensus chain stores the MMR root a proof was generated against under the
+            // consensus block number equal to the proof's leaf count, and the proof must be
+            // generated at or before the consensus block that included the bundle. The XDM is
+            // invalid otherwise, and no MMR root storage proof is required.
+            let is_valid_mmr_proof = if !consensus_chain_mmr_leaf_proof
+                .has_bound_consensus_block_number()
+                || claimed_consensus_block_number > *bad_receipt.consensus_block_number()
+            {
+                false
+            } else {
                 let MmrRootProof {
                     mmr_proof,
                     mmr_root_storage_proof,
-                } = mmr_root_proof;
+                } = maybe_mmr_root_proof
+                    .ok_or(VerificationError::UnexpectedInvalidBundleProofData)?;
 
                 let leaf_data = MPV::verify_proof_and_extract_leaf(mmr_proof)
                     .ok_or(VerificationError::BadMmrProof)?;
 
-                <MmrRootStorageProof<MmrHash> as BasicStorageProof<CBlock>>::verify::<SKP>(
-                    mmr_root_storage_proof,
-                    consensus_chain_mmr_leaf_proof.consensus_block_number,
-                    &leaf_data.state_root(),
-                )?
-            };
+                let mmr_root =
+                    <MmrRootStorageProof<MmrHash> as BasicStorageProof<CBlock>>::verify::<SKP>(
+                        mmr_root_storage_proof,
+                        claimed_consensus_block_number,
+                        &leaf_data.state_root(),
+                    )?;
 
-            // Verify the original XDM mmr proof statelessly to get the original result
-            let is_valid_mmr_proof =
-                MPV::verify_proof_stateless(mmr_root, consensus_chain_mmr_leaf_proof).is_some();
+                // Verify the original XDM mmr proof statelessly to get the original result
+                MPV::verify_proof_stateless(mmr_root, consensus_chain_mmr_leaf_proof).is_some()
+            };
 
             if is_valid_mmr_proof == is_good_invalid_fraud_proof {
                 return Err(VerificationError::InvalidProof);

@@ -21,6 +21,7 @@ use parity_scale_codec::{Decode, Encode};
 use scale_info::TypeInfo;
 use sp_core::DecodeWithMemTracking;
 use sp_mmr_primitives::{EncodableOpaqueLeaf, LeafProof as MmrProof};
+use sp_runtime::traits::{UniqueSaturatedInto, Zero};
 
 /// MMR leaf structure
 #[derive(Debug, Decode, Encode, TypeInfo, PartialEq, Eq, Clone)]
@@ -61,7 +62,11 @@ pub struct LeafDataV0<BlockNumber, Hash> {
 // consensus chain runtime.
 #[derive(Debug, Clone, Encode, Decode, Eq, PartialEq, TypeInfo, DecodeWithMemTracking)]
 pub struct ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash> {
-    /// Consensus block info from which this proof was generated.
+    /// Consensus block the proof was generated at.
+    ///
+    /// Must be bound to the proof's leaf count: the consensus chain stores the MMR root the proof
+    /// is verified against under this block number, so `consensus_block_number` must equal
+    /// `proof.leaf_count`. Use [`Self::has_bound_consensus_block_number`] to check it.
     pub consensus_block_number: CBlockNumber,
     pub consensus_block_hash: CBlockHash,
     /// Encoded MMR leaf
@@ -70,12 +75,48 @@ pub struct ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash> {
     pub proof: MmrProof<MmrHash>,
 }
 
+impl<CBlockNumber, CBlockHash, MmrHash>
+    ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash>
+where
+    CBlockNumber: Copy + UniqueSaturatedInto<u64> + Zero,
+{
+    /// Returns whether the claimed `consensus_block_number` is bound to the MMR proof.
+    ///
+    /// The consensus chain stores the MMR root of a given number of leaves under the consensus
+    /// block number of the same value, so a proof generated against that root must claim
+    /// `consensus_block_number == proof.leaf_count`.
+    pub fn has_bound_consensus_block_number(&self) -> bool {
+        !self.consensus_block_number.is_zero()
+            && self.consensus_block_number.unique_saturated_into() == self.proof.leaf_count
+    }
+}
+
 /// Trait to verify MMR proofs
 pub trait MmrProofVerifier<MmrHash, CBlockNumber: Decode, CBlockHash: Decode> {
-    /// Returns consensus state root if the given MMR proof is valid
-    fn verify_proof_and_extract_leaf(
+    /// Verifies the MMR proof and extracts the leaf.
+    ///
+    /// Only called with a proof whose claimed consensus block number is bound to its leaf count;
+    /// [`Self::verify_proof_and_extract_leaf`] enforces that before delegating here.
+    fn verify_bound_proof_and_extract_leaf(
         mmr_leaf_proof: ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash>,
     ) -> Option<MmrLeaf<CBlockNumber, CBlockHash>>;
+
+    /// Verifies the MMR proof and extracts the leaf, rejecting a proof whose claimed consensus
+    /// block number is not bound to its leaf count.
+    ///
+    /// This is the entry point verifiers use through this trait. The binding is part of the
+    /// verification rather than something every implementor has to remember.
+    fn verify_proof_and_extract_leaf(
+        mmr_leaf_proof: ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash>,
+    ) -> Option<MmrLeaf<CBlockNumber, CBlockHash>>
+    where
+        CBlockNumber: Copy + UniqueSaturatedInto<u64> + Zero,
+    {
+        if !mmr_leaf_proof.has_bound_consensus_block_number() {
+            return None;
+        }
+        Self::verify_bound_proof_and_extract_leaf(mmr_leaf_proof)
+    }
 
     fn verify_proof_stateless(
         _mmr_root: MmrHash,
@@ -97,7 +138,7 @@ pub trait MmrProofVerifier<MmrHash, CBlockNumber: Decode, CBlockHash: Decode> {
 impl<MmrHash, CBlockNumber: Decode, CBlockHash: Decode>
     MmrProofVerifier<MmrHash, CBlockNumber, CBlockHash> for ()
 {
-    fn verify_proof_and_extract_leaf(
+    fn verify_bound_proof_and_extract_leaf(
         _mmr_leaf_proof: ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash>,
     ) -> Option<MmrLeaf<CBlockNumber, CBlockHash>> {
         None

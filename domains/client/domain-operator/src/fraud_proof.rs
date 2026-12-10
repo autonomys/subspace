@@ -27,8 +27,12 @@ use sp_domains_fraud_proof::storage_proof::{self, *};
 use sp_messenger::MessengerApi;
 use sp_mmr_primitives::MmrApi;
 use sp_runtime::generic::BlockId;
-use sp_runtime::traits::{Block as BlockT, HashingFor, Header as HeaderT, NumberFor, One};
+use sp_runtime::traits::{
+    Block as BlockT, CheckedAdd, HashingFor, Header as HeaderT, NumberFor, One,
+    UniqueSaturatedInto, Zero,
+};
 use sp_runtime::{Digest, DigestItem};
+use sp_subspace_mmr::ConsensusChainMmrLeafProof;
 use sp_trie::LayoutV1;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -76,6 +80,22 @@ pub enum FraudProofError {
     },
     #[error("Fail to generate the storage proof")]
     StorageProof(#[from] storage_proof::GenerationError),
+}
+
+/// Whether an MMR root proof is needed to verify the XDM at the claimed block number.
+///
+/// The verifier treats a claimed number that is not bound to the proof's leaf count, or one after
+/// the receipt's consensus block, as proving the XDM invalid by itself, so it needs no MMR root
+/// proof.
+fn needs_mmr_root_proof<CBlockNumber, CBlockHash, MmrHash>(
+    xdm_mmr_proof: &ConsensusChainMmrLeafProof<CBlockNumber, CBlockHash, MmrHash>,
+    receipt_consensus_block_number: CBlockNumber,
+) -> bool
+where
+    CBlockNumber: Copy + UniqueSaturatedInto<u64> + Zero + PartialOrd,
+{
+    xdm_mmr_proof.has_bound_consensus_block_number()
+        && xdm_mmr_proof.consensus_block_number <= receipt_consensus_block_number
 }
 
 pub struct FraudProofGenerator<Block: BlockT, CBlock, Client, CClient, Backend, E> {
@@ -772,32 +792,46 @@ where
                         // `None` this is not an XDM so not need to generate mmr root proof
                         None => None,
                         Some(xdm_mmr_proof) => {
-                            let xdm_mmr_proof_constructed_at_number =
-                                xdm_mmr_proof.consensus_block_number;
+                            if !needs_mmr_root_proof(
+                                &xdm_mmr_proof,
+                                *local_receipt.consensus_block_number(),
+                            ) {
+                                // The verifier needs no MMR root proof for this number.
+                                None
+                            } else {
+                                let xdm_mmr_proof_constructed_at_number =
+                                    xdm_mmr_proof.consensus_block_number;
 
-                            // The MMR leaf is added to the state at the next block
-                            let mmr_root_state_added_at_number =
-                                xdm_mmr_proof_constructed_at_number + One::one();
-                            let mmr_root_state_added_at_hash = self.consensus_client.hash(mmr_root_state_added_at_number)?.ok_or_else(|| {
-                                sp_blockchain::Error::Backend(format!(
-                                    "Consensus block hash for #{mmr_root_state_added_at_number:?} not found",
-                                ))
-                            })?;
+                                // The MMR leaf is added to the state at the next block
+                                let mmr_root_state_added_at_number =
+                                    xdm_mmr_proof_constructed_at_number
+                                        .checked_add(&One::one())
+                                        .ok_or_else(|| {
+                                            sp_blockchain::Error::Backend(format!(
+                                                "Consensus block number #{xdm_mmr_proof_constructed_at_number:?} overflowed adding one",
+                                            ))
+                                        })?;
+                                let mmr_root_state_added_at_hash = self.consensus_client.hash(mmr_root_state_added_at_number)?.ok_or_else(|| {
+                                    sp_blockchain::Error::Backend(format!(
+                                        "Consensus block hash for #{mmr_root_state_added_at_number:?} not found",
+                                    ))
+                                })?;
 
-                            let mmr_proof = sc_domains::generate_mmr_proof(
-                                &self.consensus_client,
-                                mmr_root_state_added_at_number,
-                            )?;
-                            let mmr_root_storage_proof = MmrRootStorageProof::generate(
-                                self.consensus_client.as_ref(),
-                                mmr_root_state_added_at_hash,
-                                xdm_mmr_proof_constructed_at_number,
-                                &self.storage_key_provider,
-                            )?;
-                            Some(MmrRootProof {
-                                mmr_proof,
-                                mmr_root_storage_proof,
-                            })
+                                let mmr_proof = sc_domains::generate_mmr_proof(
+                                    &self.consensus_client,
+                                    mmr_root_state_added_at_number,
+                                )?;
+                                let mmr_root_storage_proof = MmrRootStorageProof::generate(
+                                    self.consensus_client.as_ref(),
+                                    mmr_root_state_added_at_hash,
+                                    xdm_mmr_proof_constructed_at_number,
+                                    &self.storage_key_provider,
+                                )?;
+                                Some(MmrRootProof {
+                                    mmr_proof,
+                                    mmr_root_storage_proof,
+                                })
+                            }
                         }
                     };
 
@@ -1034,5 +1068,43 @@ where
 
         self.generate_execution_phase(local_receipt_domain_block_hash, local_trace.len(), mismatch)
             .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_mmr_root_proof;
+    use sp_core::H256;
+    use sp_mmr_primitives::{EncodableOpaqueLeaf, LeafProof};
+    use sp_subspace_mmr::ConsensusChainMmrLeafProof;
+
+    fn xdm_mmr_proof(
+        consensus_block_number: u32,
+        leaf_count: u64,
+    ) -> ConsensusChainMmrLeafProof<u32, H256, H256> {
+        ConsensusChainMmrLeafProof {
+            consensus_block_number,
+            consensus_block_hash: H256::default(),
+            opaque_mmr_leaf: EncodableOpaqueLeaf(Vec::new()),
+            proof: LeafProof {
+                leaf_indices: Vec::new(),
+                leaf_count,
+                items: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn mmr_root_proof_is_skipped_for_invalid_claims() {
+        // A claim beyond the receipt's consensus block, a nonzero mismatch, and the extreme
+        // unbound claim all prove the XDM invalid on their own, so the generator emits no MMR
+        // root proof for them.
+        assert!(!needs_mmr_root_proof(&xdm_mmr_proof(17, 17), 16));
+        assert!(!needs_mmr_root_proof(&xdm_mmr_proof(u32::MAX, 16), 16));
+        assert!(!needs_mmr_root_proof(&xdm_mmr_proof(4, 16), 16));
+        assert!(!needs_mmr_root_proof(&xdm_mmr_proof(16, 16), 15));
+        // This claim is bound and within the receipt's consensus block.
+        assert!(needs_mmr_root_proof(&xdm_mmr_proof(16, 16), 16));
+        assert!(needs_mmr_root_proof(&xdm_mmr_proof(16, 16), 17));
     }
 }
