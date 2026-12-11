@@ -7,3 +7,5 @@
 # release binaries' build scripts fail the build when it is missing.
 [build]
 rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']
+[target.'cfg(all())']
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']
