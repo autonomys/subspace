@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use crate::mmr::sync::MmrSync;
 use crate::sync_from_dsn::PieceGetter;
 use crate::sync_from_dsn::segment_header_downloader::SegmentHeaderDownloader;
@@ -169,7 +172,7 @@ where
     AS: AuxStore,
     PG: PieceGetter,
 {
-    sync_segment_headers(segment_headers_store, node)
+    sync_segment_headers(segment_headers_store, node, SEGMENT_DOWNLOAD_RETRY_DELAY)
         .await
         .map_err(|error| format!("Failed to sync segment headers: {error}"))?;
 
@@ -502,6 +505,7 @@ where
 async fn sync_segment_headers<AS>(
     segment_headers_store: &SegmentHeadersStore<AS>,
     node: &Node,
+    retry_delay: Duration,
 ) -> Result<(), Error>
 where
     AS: AuxStore,
@@ -513,10 +517,21 @@ where
                 .to_string(),
         )
     })?;
-    let new_segment_headers = SegmentHeaderDownloader::new(node)
-        .get_segment_headers(&last_segment_header)
-        .await
-        .map_err(|error| error.to_string())?;
+    let segment_header_downloader = SegmentHeaderDownloader::new(node);
+    // Download failures depend on which peers answered, so they are retried rather than ending
+    // snap sync
+    let new_segment_headers = loop {
+        let error = match segment_header_downloader
+            .get_segment_headers(&last_segment_header)
+            .await
+        {
+            Ok(new_segment_headers) => break new_segment_headers,
+            Err(error) => error.to_string(),
+        };
+
+        warn!(%error, ?retry_delay, "Failed to download segment headers, retrying");
+        sleep(retry_delay).await;
+    };
 
     debug!("Found {} new segment headers", new_segment_headers.len());
 
