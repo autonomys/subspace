@@ -1924,3 +1924,74 @@ mod benchmark_fixtures_gen {
         .unwrap();
     }
 }
+
+#[test]
+fn test_relay_message_rejects_a_proven_message_that_does_not_match_the_xdm() {
+    let mut consensus_ext = consensus_chain::new_test_ext();
+    let mut domain_ext = chain_a::new_test_ext();
+    let consensus_id = consensus_chain::SelfChainId::get();
+    let domain_id = chain_a::SelfChainId::get();
+    let channel_id = ChannelId::zero();
+
+    // The consensus outbox holds a `ChannelOpen` to the domain at nonce 0.
+    consensus_ext.execute_with(|| {
+        ChainAllowlist::<consensus_chain::Runtime>::put(BTreeSet::from([domain_id]));
+        assert_ok!(Pallet::<consensus_chain::Runtime>::initiate_channel(
+            consensus_chain::RuntimeOrigin::signed(USER_ACCOUNT),
+            domain_id,
+        ));
+    });
+    let (consensus_state_root, _, message_proof) =
+        storage_proof_of_outbox_messages::<consensus_chain::Runtime>(
+            consensus_ext.as_backend(),
+            domain_id,
+            channel_id,
+            Nonce::zero(),
+        );
+
+    // The proof is for the consensus chain's message, but the XDM names the domain as its source.
+    let xdm = CrossDomainMessage {
+        src_chain_id: domain_id,
+        dst_chain_id: domain_id,
+        channel_id,
+        nonce: Nonce::zero(),
+        proof: Proof::Consensus {
+            consensus_chain_mmr_proof: default_consensus_proof(),
+            message_proof,
+        },
+        weight_tag: MessageWeightTag::ProtocolChannelOpen,
+    };
+
+    domain_ext.execute_with(|| {
+        // The domain has already received messages up to nonce 5 on channel 0.
+        Channels::<chain_a::Runtime>::insert(
+            consensus_id,
+            channel_id,
+            Channel {
+                channel_id,
+                state: ChannelState::Open,
+                next_inbox_nonce: Nonce::from(5u32),
+                next_outbox_nonce: Nonce::zero(),
+                latest_response_received_message_nonce: None,
+                max_outgoing_messages: 25,
+                maybe_owner: None,
+                channel_reserve_fee: 0,
+            },
+        );
+
+        let res = Pallet::<chain_a::Runtime>::validate_relay_message(&xdm, consensus_state_root);
+        if let Ok(validated) = &res {
+            assert_ok!(Pallet::<chain_a::Runtime>::pre_dispatch_relay_message(
+                validated.message.clone(),
+                validated.should_init_channel,
+            ));
+        }
+        assert!(res.is_err());
+        assert_eq!(
+            Channels::<chain_a::Runtime>::get(consensus_id, channel_id)
+                .unwrap()
+                .next_inbox_nonce,
+            Nonce::from(5u32)
+        );
+    });
+}
