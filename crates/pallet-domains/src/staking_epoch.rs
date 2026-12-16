@@ -522,7 +522,12 @@ pub(crate) fn do_slash_operator<T: Config>(
 
         let mut total_stake = operator.current_total_stake;
         let mut total_shares = operator.current_total_shares;
-        let share_price = SharePrice::new::<T>(total_shares, total_stake)?;
+        // There is no share price when only pending deposits are left.
+        let maybe_share_price = if total_shares.is_zero() || total_stake.is_zero() {
+            None
+        } else {
+            Some(SharePrice::new::<T>(total_shares, total_stake)?)
+        };
 
         let mut total_storage_fee_deposit = operator.total_storage_fee_deposit;
 
@@ -581,7 +586,11 @@ pub(crate) fn do_slash_operator<T: Config>(
                 .ok_or(TransitionError::ShareOverflow)?;
 
             // current staked amount
-            let nominator_staked_amount = share_price.shares_to_stake::<T>(nominator_shares);
+            let nominator_staked_amount = match &maybe_share_price {
+                _ if nominator_shares.is_zero() => Zero::zero(),
+                Some(share_price) => share_price.shares_to_stake::<T>(nominator_shares),
+                None => return Err(TransitionError::ZeroSharePrice),
+            };
             total_stake = total_stake
                 .checked_sub(&nominator_staked_amount)
                 .ok_or(TransitionError::BalanceOverflow)?;
@@ -592,9 +601,9 @@ pub(crate) fn do_slash_operator<T: Config>(
                 .unwrap_or_default();
 
             // do not slash the deposit that is not staked yet
-            let amount_to_slash_in_holding = locked_amount
-                .checked_sub(&pending_deposit)
-                .ok_or(TransitionError::BalanceUnderflow)?;
+            let amount_to_slash_in_holding = locked_amount.saturating_sub(pending_deposit);
+            // Release at most what remains of this operator's own hold entry.
+            let amount_to_release = locked_amount.saturating_sub(amount_to_slash_in_holding);
 
             T::Currency::transfer_on_hold(
                 &staked_hold_id,
@@ -611,7 +620,7 @@ pub(crate) fn do_slash_operator<T: Config>(
             T::Currency::release(
                 &staked_hold_id,
                 &nominator_id,
-                pending_deposit,
+                amount_to_release,
                 Precision::BestEffort,
             )
             .map_err(|_| TransitionError::RemoveLock)?;

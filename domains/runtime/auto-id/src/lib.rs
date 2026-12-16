@@ -350,7 +350,7 @@ type MmrHash = <Keccak256 as sp_runtime::traits::Hash>::Output;
 pub struct MmrProofVerifier;
 
 impl sp_subspace_mmr::MmrProofVerifier<MmrHash, NumberFor<Block>, Hash> for MmrProofVerifier {
-    fn verify_proof_and_extract_leaf(
+    fn verify_bound_proof_and_extract_leaf(
         mmr_leaf_proof: ConsensusChainMmrLeafProof<NumberFor<Block>, Hash, MmrHash>,
     ) -> Option<MmrLeaf<ConsensusBlockNumber, ConsensusBlockHash>> {
         let ConsensusChainMmrLeafProof {
@@ -589,22 +589,23 @@ fn create_unsigned_general_extrinsic(call: RuntimeCall) -> UncheckedExtrinsic {
     UncheckedExtrinsic::new_transaction(call, extra)
 }
 
+fn is_xdm_proof_valid(
+    xdm_mmr_proof: &ConsensusChainMmrLeafProof<ConsensusBlockNumber, ConsensusBlockHash, MmrHash>,
+) -> bool {
+    <MmrProofVerifier as sp_subspace_mmr::MmrProofVerifier<
+        MmrHash,
+        NumberFor<Block>,
+        Hash,
+    >>::verify_proof_and_extract_leaf(xdm_mmr_proof.clone())
+    .is_some()
+}
+
 fn is_xdm_mmr_proof_valid(ext: &ExtrinsicFor<Block>) -> Option<bool> {
     match &ext.function {
         RuntimeCall::Messenger(pallet_messenger::Call::relay_message { msg })
         | RuntimeCall::Messenger(pallet_messenger::Call::relay_message_response { msg }) => {
-            let ConsensusChainMmrLeafProof {
-                consensus_block_number,
-                opaque_mmr_leaf,
-                proof,
-                ..
-            } = msg.proof.consensus_mmr_proof();
-
-            if !is_consensus_block_finalized(consensus_block_number) {
-                return Some(false);
-            }
-
-            Some(verify_mmr_proof(vec![opaque_mmr_leaf], proof.encode()))
+            let xdm_mmr_proof = msg.proof.consensus_mmr_proof();
+            Some(is_xdm_proof_valid(&xdm_mmr_proof))
         }
         _ => None,
     }

@@ -1172,13 +1172,21 @@ pub(crate) fn do_unlock_funds<T: Config>(
             .checked_sub(&total_storage_fee_refund)
             .ok_or(Error::BalanceUnderflow)?;
 
-        // If the amount to release is more than currently locked,
+        // An unconverted pending deposit is still part of `DepositOnHold` regardless of whether
+        // its epoch share price is available, so its amount must stay held.
+        let unstaked_pending_deposit = Deposits::<T>::get(operator_id, nominator_id.clone())
+            .and_then(|deposit| deposit.pending)
+            .map(|pending_deposit| pending_deposit.amount)
+            .unwrap_or_default();
+
+        // If the amount to release is more than currently unlocked staked funds,
         // mint the diff and release the rest
         let (amount_to_mint, amount_to_release) = DepositOnHold::<T>::try_mutate(
             (operator_id, nominator_id.clone()),
             |deposit_on_hold| {
-                let amount_to_release = total_unlocked_amount.min(*deposit_on_hold);
-                let amount_to_mint = total_unlocked_amount.saturating_sub(*deposit_on_hold);
+                let releasable_hold = deposit_on_hold.saturating_sub(unstaked_pending_deposit);
+                let amount_to_release = total_unlocked_amount.min(releasable_hold);
+                let amount_to_mint = total_unlocked_amount.saturating_sub(releasable_hold);
 
                 *deposit_on_hold = deposit_on_hold.saturating_sub(amount_to_release);
 
