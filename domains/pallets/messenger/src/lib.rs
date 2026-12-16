@@ -1360,6 +1360,16 @@ mod pallet {
                     TransactionValidityError::Invalid(InvalidTransaction::BadProof)
                 })?;
 
+            // The decoded message must be the one `xdm` names.
+            ensure!(
+                msg.src_chain_id == xdm.src_chain_id
+                    && msg.dst_chain_id == T::SelfChainId::get()
+                    && xdm.dst_chain_id == T::SelfChainId::get()
+                    && msg.channel_id == xdm.channel_id
+                    && msg.nonce == xdm.nonce,
+                InvalidTransaction::BadProof
+            );
+
             Ok(msg)
         }
 
