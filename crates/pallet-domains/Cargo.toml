@@ -52,9 +52,13 @@ hex-literal.workspace = true
 pallet-subspace.workspace = true
 pallet-timestamp.workspace = true
 pallet-block-fees.workspace = true
+polkadot-ckb-merkle-mountain-range = "0.8.4"
 prop-test.workspace = true
 sp-externalities.workspace = true
 sp-keystore.workspace = true
+sp-mmr-primitives = { workspace = true, features = ["std"] }
+sp-state-machine = { workspace = true, features = ["std"] }
+sp-trie = { workspace = true, features = ["std"] }
 
 [features]
 default = ["std"]
