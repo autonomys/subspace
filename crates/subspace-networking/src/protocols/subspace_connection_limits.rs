@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use libp2p::connection_limits::{Behaviour as ConnectionLimitsBehaviour, ConnectionLimits};
 use libp2p::core::Endpoint;
 use libp2p::core::transport::PortUse;
@@ -107,6 +110,15 @@ impl NetworkBehaviour for Behaviour {
         local_addr: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
+        // The inner behaviour releases the slot of a pending connection before checking established connection limits,
+        // so it must see every connection, even though the result is ignored for allow-listed peers below
+        let result = self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        );
+
         if let Some((_ip_addresses, attempts)) = self.incoming_allow_list.get_mut(&peer) {
             *attempts -= 1;
 
@@ -117,12 +129,7 @@ impl NetworkBehaviour for Behaviour {
             return Ok(Self::ConnectionHandler {});
         }
 
-        self.inner.handle_established_inbound_connection(
-            connection_id,
-            peer,
-            local_addr,
-            remote_addr,
-        )
+        result
     }
 
     fn handle_pending_outbound_connection(
