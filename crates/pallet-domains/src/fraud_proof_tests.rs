@@ -1,8 +1,12 @@
 //! Tests for XDM fraud proof verification and cross-domain execution receipt handling.
 
+use crate::block_tree::BlockTreeNode;
 use crate::domain_registry::DomainConfigParams;
 use crate::mock::{Balance, Block, DOMAIN_ID, Domains, Test};
-use crate::pallet::{BlockTree, BlockTreeNodes, HeadReceiptNumber, NextDomainId, PendingSlashes};
+use crate::pallet::{
+    BlockTree, BlockTreeNodes, HeadReceiptNumber, LatestConfirmedDomainExecutionReceipt,
+    NextDomainId, PendingSlashes,
+};
 use crate::staking_epoch::do_finalize_domain_current_epoch;
 use crate::tests::{
     create_dummy_bundle_with_receipts, extend_block_tree_from_zero, get_block_tree_node_at,
@@ -12,9 +16,8 @@ use crate::{Config, DomainHashingFor, FraudProofError, OperatorConfig, RawOrigin
 use domain_runtime_primitives::opaque::Header as DomainHeader;
 use frame_support::assert_ok;
 use frame_support::traits::Currency;
+use frame_system::RawOrigin as SystemOrigin;
 use parity_scale_codec::{Compact, Encode};
-use polkadot_ckb_merkle_mountain_range::util::{MemMMR, MemStore};
-use polkadot_ckb_merkle_mountain_range::{MMR, Merge, MerkleProof, leaf_index_to_pos};
 use sp_core::{H256, Pair};
 use sp_domains::bundle::{InboxedBundle, InvalidBundleType};
 use sp_domains::execution_receipt::ExecutionReceipt;
@@ -36,6 +39,8 @@ use sp_domains_fraud_proof::{
     DomainInherentExtrinsic, DomainInherentExtrinsicData, DomainStorageKeyRequest,
     FraudProofExtension, FraudProofHostFunctions, StatelessDomainRuntimeCall,
 };
+use sp_mmr_primitives::mmr_lib::util::{MemMMR, MemStore};
+use sp_mmr_primitives::mmr_lib::{self, MMR, Merge, MerkleProof, leaf_index_to_pos};
 use sp_mmr_primitives::{EncodableOpaqueLeaf, LeafProof};
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as HashT};
@@ -68,10 +73,7 @@ struct TestMerge;
 impl Merge for TestMerge {
     type Item = TestNode;
 
-    fn merge(
-        left: &Self::Item,
-        right: &Self::Item,
-    ) -> polkadot_ckb_merkle_mountain_range::Result<Self::Item> {
+    fn merge(left: &Self::Item, right: &Self::Item) -> mmr_lib::Result<Self::Item> {
         let mut concat = left.hash().as_bytes().to_vec();
         concat.extend_from_slice(right.hash().as_bytes());
         Ok(TestNode::Hash(BlakeTwo256::hash(&concat)))
@@ -426,6 +428,12 @@ fn invalid_xdm_fraud_proof_requires_bound_consensus_block_number() {
         TestMmrProofVerifier::verify_proof_and_extract_leaf(zero_xdm_leaf_proof.clone()).is_none(),
         "consensus block number zero must be rejected by the verifier"
     );
+    let mut empty_mmr_leaf_proof = zero_xdm_leaf_proof.clone();
+    empty_mmr_leaf_proof.proof.leaf_count = 0;
+    assert!(
+        !empty_mmr_leaf_proof.has_bound_consensus_block_number(),
+        "consensus block number zero must be rejected even when it equals the leaf count"
+    );
     assert!(
         TestMmrProofVerifier::verify_proof_and_extract_leaf(honest_xdm_leaf_proof.clone())
             .is_some(),
@@ -501,12 +509,10 @@ fn invalid_xdm_fraud_proof_requires_bound_consensus_block_number() {
         );
     });
 
-    // The same applies to a nonzero mismatched number.
-    let prefix_store = MemStore::<TestNode>::default();
-    let prefix_mmr = build_mmr(&prefix_store, &leaf_encodings[0..4]);
-    let early_root = mmr_root(&prefix_mmr);
+    // The same applies to a nonzero mismatched number. The root stored under it is the one the XDM
+    // proof verifies against, so only the number check can reject the XDM.
     let (early_state_root, early_storage_proof) =
-        trie_with_key(mmr_root_storage_key(4), early_root.encode());
+        trie_with_key(mmr_root_storage_key(4), live_mmr_root.encode());
     let mut early_leaves: Vec<MmrLeaf<u32, H256>> = leaves.clone();
     early_leaves[STATE_LEAF_INDEX as usize] = MmrLeaf::V0(LeafDataV0 {
         block_number: STATE_LEAF_INDEX as u32,
@@ -819,6 +825,22 @@ fn cross_domain_bad_receipt_hash_is_rejected() {
             crate::Error::<Test>::FraudProof(FraudProofError::BadReceiptNotOfDomain).into()
         );
 
+        assert_ok!(Domains::freeze_domain(
+            SystemOrigin::Root.into(),
+            honest_domain
+        ));
+        let err = Domains::prune_domain_execution_receipt(
+            SystemOrigin::Root.into(),
+            honest_domain,
+            other_receipt_hash,
+        )
+        .map_err(|e| e.error)
+        .unwrap_err();
+        assert_eq!(
+            err,
+            crate::Error::<Test>::FraudProof(FraudProofError::BadReceiptNotOfDomain).into()
+        );
+
         // Nothing was pruned or slashed.
         assert_eq!(
             BlockTree::<Test>::get(honest_domain, receipt_height),
@@ -835,6 +857,69 @@ fn cross_domain_bad_receipt_hash_is_rejected() {
             BlockTree::<Test>::get(other_domain, 1),
             Some(other_receipt_hash),
             "the other domain must be untouched"
+        );
+    });
+}
+
+/// A confirmed receipt can't be targeted by a fraud proof or pruned.
+#[test]
+fn confirmed_bad_receipt_is_rejected() {
+    let mut ext = new_test_ext_with_extensions();
+    ext.execute_with(|| {
+        let domain_id = register_genesis_domain_with_chain_id(0u128, 1, "domain", 4001);
+        extend_block_tree_from_zero(domain_id, 0, 5);
+        let head_receipt_number = HeadReceiptNumber::<Test>::get(domain_id);
+
+        // Confirming a receipt normally removes it from the block tree, so mark it as confirmed
+        // directly.
+        let BlockTreeNode {
+            execution_receipt, ..
+        } = get_block_tree_node_at::<Test>(domain_id, 1).unwrap();
+        let receipt_hash = execution_receipt.hash::<DomainHashingFor<Test>>();
+        LatestConfirmedDomainExecutionReceipt::<Test>::insert(domain_id, execution_receipt);
+
+        let fraud_proof = FraudProof {
+            domain_id,
+            bad_receipt_hash: receipt_hash,
+            maybe_mmr_proof: None,
+            maybe_domain_runtime_code_proof: None,
+            proof: FraudProofVariant::InvalidDomainBlockHash(InvalidDomainBlockHashProof {
+                digest_storage_proof: StorageProof::empty(),
+            }),
+        };
+        assert_eq!(
+            Domains::validate_fraud_proof(&fraud_proof),
+            Err(FraudProofError::BadReceiptAlreadyConfirmed)
+        );
+
+        let already_confirmed =
+            crate::Error::<Test>::FraudProof(FraudProofError::BadReceiptAlreadyConfirmed).into();
+        let err = Domains::submit_fraud_proof(
+            DomainOrigin::ValidatedUnsigned.into(),
+            Box::new(fraud_proof),
+        )
+        .map_err(|e| e.error)
+        .unwrap_err();
+        assert_eq!(err, already_confirmed);
+
+        assert_ok!(Domains::freeze_domain(SystemOrigin::Root.into(), domain_id));
+        let err = Domains::prune_domain_execution_receipt(
+            SystemOrigin::Root.into(),
+            domain_id,
+            receipt_hash,
+        )
+        .map_err(|e| e.error)
+        .unwrap_err();
+        assert_eq!(err, already_confirmed);
+
+        assert_eq!(
+            BlockTree::<Test>::get(domain_id, 1),
+            Some(receipt_hash),
+            "the confirmed receipt must be untouched"
+        );
+        assert_eq!(
+            HeadReceiptNumber::<Test>::get(domain_id),
+            head_receipt_number
         );
     });
 }

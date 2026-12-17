@@ -1738,7 +1738,7 @@ pub(crate) mod tests {
         do_reward_operators, do_unlock_funds, do_withdraw_stake,
     };
     use crate::staking_epoch::{do_finalize_domain_current_epoch, do_slash_operator};
-    use crate::tests::{create_dummy_bundle_with_receipts, create_dummy_receipt, new_test_ext};
+    use crate::tests::new_test_ext;
     use crate::{
         BalanceOf, DeactivatedOperators, DeregisteredOperators, Error, MAX_NOMINATORS_TO_SLASH,
         NominatorId, OperatorEpochSharePrice, SlashedReason, bundle_storage_fund,
@@ -1750,7 +1750,7 @@ pub(crate) mod tests {
     use frame_support::{assert_err, assert_ok};
     use prop_test::prelude::*;
     use prop_test::proptest::test_runner::TestCaseResult;
-    use sp_core::{H256, Pair, sr25519};
+    use sp_core::{Pair, sr25519};
     use sp_domains::{
         DomainId, OperatorAllowList, OperatorId, OperatorPair, OperatorPublicKey,
         OperatorRewardSource,
@@ -4905,13 +4905,9 @@ pub(crate) mod tests {
                     .contains(&operator_id)
             );
 
-            // Submitting a bundle processes the pending slash.
-            let receipt = create_dummy_receipt(1, H256::random(), H256::random(), vec![]);
-            let bundle =
-                create_dummy_bundle_with_receipts(domain_id, operator_id, H256::random(), receipt);
-            assert_ok!(Domains::submit_bundle(
-                crate::RawOrigin::ValidatedUnsigned.into(),
-                bundle,
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
             ));
             assert!(
                 !PendingSlashes::<Test>::get(domain_id)
@@ -5095,18 +5091,15 @@ pub(crate) mod tests {
 
             // A pending deposit in the current epoch.
             do_nominate_operator::<Test>(operator_id, nominator_account, 40 * AI3).unwrap();
-            let pending = Deposits::<Test>::get(operator_id, nominator_account)
+            let pending_deposit = Deposits::<Test>::get(operator_id, nominator_account)
                 .unwrap()
                 .pending
-                .unwrap()
-                .amount;
+                .unwrap();
 
             // Reduce the hold below the pending deposit.
-            DepositOnHold::<Test>::insert(
-                (operator_id, nominator_account),
-                pending.saturating_sub(1),
-            );
-            assert!(DepositOnHold::<Test>::get((operator_id, nominator_account)) < pending);
+            let remaining_hold = pending_deposit.amount - 1;
+            DepositOnHold::<Test>::insert((operator_id, nominator_account), remaining_hold);
+            let free_before = <Test as Config>::Currency::free_balance(nominator_account);
 
             do_mark_operators_as_slashed::<Test>(
                 vec![operator_id],
@@ -5119,12 +5112,9 @@ pub(crate) mod tests {
                     .contains(&operator_id)
             );
 
-            let receipt = create_dummy_receipt(1, H256::random(), H256::random(), vec![]);
-            let bundle =
-                create_dummy_bundle_with_receipts(domain_id, operator_id, H256::random(), receipt);
-            assert_ok!(Domains::submit_bundle(
-                crate::RawOrigin::ValidatedUnsigned.into(),
-                bundle,
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
             ));
             assert!(
                 !PendingSlashes::<Test>::get(domain_id)
@@ -5135,6 +5125,48 @@ pub(crate) mod tests {
             assert_eq!(
                 do_slash_operator::<Test>(domain_id, MAX_NOMINATORS_TO_SLASH),
                 Ok(0),
+            );
+            assert_eq!(
+                <Test as Config>::Currency::free_balance(nominator_account) - free_before,
+                remaining_hold + pending_deposit.storage_fee_deposit,
+                "the nominator must get back the remaining hold and the storage fee deposit"
+            );
+        });
+    }
+
+    /// An operator with shares but no stake can't be slashed.
+    #[test]
+    fn slash_fails_for_shares_without_stake() {
+        let domain_id = DomainId::new(0);
+        let operator_account = 1u128;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let (operator_id, _) = register_operator(
+                domain_id,
+                operator_account,
+                250 * AI3,
+                200 * AI3,
+                10 * AI3,
+                pair.public(),
+                Default::default(),
+                BTreeMap::new(),
+            );
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            Operators::<Test>::mutate(operator_id, |maybe_operator| {
+                maybe_operator.as_mut().unwrap().current_total_stake = Zero::zero();
+            });
+
+            do_mark_operators_as_slashed::<Test>(
+                vec![operator_id],
+                SlashedReason::InvalidBundle(1),
+            )
+            .unwrap();
+            assert_eq!(
+                do_slash_operator::<Test>(domain_id, MAX_NOMINATORS_TO_SLASH),
+                Err(StakingError::ZeroSharePrice),
             );
         });
     }

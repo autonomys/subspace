@@ -9268,7 +9268,6 @@ dependencies = [
  "pallet-subspace",
  "pallet-timestamp",
  "parity-scale-codec",
- "polkadot-ckb-merkle-mountain-range",
  "prop-test",
  "scale-info",
  "schnorrkel",
