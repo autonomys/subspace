@@ -1243,4 +1243,140 @@ mod tests {
             do_slash_operator::<Test>(domain_id, MAX_NOMINATORS_TO_SLASH).unwrap();
         });
     }
+
+    /// The operator is cleaned up when only pending deposits are left for the next slash batch.
+    #[test]
+    fn slash_batch_with_only_pending_deposits_left() {
+        use crate::pallet::PendingSlashes;
+        use frame_support::traits::fungible::Mutate;
+
+        let domain_id = DomainId::new(0);
+        let operator_account = 1;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+        new_test_ext().execute_with(|| {
+            let (operator_id, _) = register_operator(
+                domain_id,
+                operator_account,
+                250 * AI3,
+                200 * AI3,
+                AI3,
+                pair.public(),
+                Default::default(),
+                BTreeMap::new(),
+            );
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            // The owner holds every share, so the second batch only has pending deposits.
+            let nominators = 2..(MAX_NOMINATORS_TO_SLASH as u128 + 3);
+            for nominator in nominators.clone() {
+                Balances::set_balance(&nominator, 150 * AI3);
+                do_nominate_operator::<Test>(operator_id, nominator, 10 * AI3).unwrap();
+            }
+
+            do_mark_operators_as_slashed::<Test>(
+                vec![operator_id],
+                SlashedReason::InvalidBundle(1),
+            )
+            .unwrap();
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
+            ));
+            assert!(
+                Operators::<Test>::get(operator_id)
+                    .unwrap()
+                    .current_total_shares
+                    .is_zero()
+            );
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
+            ));
+
+            assert_eq!(PendingSlashes::<Test>::get(domain_id), None);
+            assert_eq!(Operators::<Test>::get(operator_id), None);
+            let hold_id = HoldIdentifierWrapper::staking_staked();
+            for nominator in nominators {
+                assert_eq!(
+                    Balances::balance_on_hold(&hold_id, &nominator),
+                    Zero::zero()
+                );
+                assert_eq!(Balances::usable_balance(nominator), 150 * AI3);
+            }
+        });
+    }
+
+    /// The staked hold is shared by every operator a nominator stakes with, so a slash moves at most the
+    /// slashed operator's own hold entry.
+    #[test]
+    fn slash_only_moves_the_hold_of_the_slashed_operator() {
+        use frame_support::traits::fungible::{Mutate, MutateHold};
+        use frame_support::traits::tokens::Precision;
+
+        let domain_id = DomainId::new(0);
+        let slashed_operator_account = 1;
+        let other_operator_account = 3;
+        let nominator_account = 2;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+        new_test_ext().execute_with(|| {
+            let (slashed_operator_id, _) = register_operator(
+                domain_id,
+                slashed_operator_account,
+                250 * AI3,
+                200 * AI3,
+                AI3,
+                pair.public(),
+                Default::default(),
+                BTreeMap::new(),
+            );
+            let (other_operator_id, _) = register_operator(
+                domain_id,
+                other_operator_account,
+                250 * AI3,
+                200 * AI3,
+                AI3,
+                pair.public(),
+                Default::default(),
+                BTreeMap::new(),
+            );
+            Balances::set_balance(&nominator_account, 100 * AI3);
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+            do_nominate_operator::<Test>(other_operator_id, nominator_account, 50 * AI3).unwrap();
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+            do_nominate_operator::<Test>(slashed_operator_id, nominator_account, 5 * AI3).unwrap();
+
+            // A hold that is already smaller than the pending deposit.
+            let hold_id = HoldIdentifierWrapper::staking_staked();
+            let pending_deposit =
+                DepositOnHold::<Test>::take((slashed_operator_id, nominator_account));
+            Balances::release(
+                &hold_id,
+                &nominator_account,
+                pending_deposit,
+                Precision::Exact,
+            )
+            .unwrap();
+            let other_operator_hold =
+                DepositOnHold::<Test>::get((other_operator_id, nominator_account));
+            assert_eq!(
+                Balances::balance_on_hold(&hold_id, &nominator_account),
+                other_operator_hold
+            );
+
+            do_mark_operators_as_slashed::<Test>(
+                vec![slashed_operator_id],
+                SlashedReason::InvalidBundle(1),
+            )
+            .unwrap();
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
+            ));
+
+            assert_eq!(
+                Balances::balance_on_hold(&hold_id, &nominator_account),
+                other_operator_hold
+            );
+        });
+    }
 }

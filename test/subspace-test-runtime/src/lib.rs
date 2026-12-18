@@ -1985,8 +1985,8 @@ impl_runtime_apis! {
 mod tests {
     use crate::{
         AccountId, Balance, Balances, BlockchainHistorySize, Executive, MIN_REPLICATION_FACTOR,
-        Runtime, RuntimeCall, RuntimeConfigs, Signature, SignedExtra, System, TotalSpacePledged,
-        TransactionFees, Transporter, UncheckedExtrinsic,
+        MmrProofVerifier, Runtime, RuntimeCall, RuntimeConfigs, Signature, SignedExtra, System,
+        TotalSpacePledged, TransactionFees, Transporter, UncheckedExtrinsic, mmr,
     };
     use frame_support::traits::{
         Currency, ExistenceRequirement, Get, OnFinalize, OnInitialize, WithdrawReasons,
@@ -1994,13 +1994,14 @@ mod tests {
     use pallet_domains::bundle_storage_fund::AccountType;
     use pallet_runtime_configs::EnableDynamicCostOfStorage;
     use parity_scale_codec::Encode;
-    use sp_core::{Pair as _, sr25519};
+    use sp_core::{H256, Pair as _, sr25519};
     use sp_domains::{DomainId, DomainsTransfersTracker, OperatorId};
     use sp_messenger::messages::ChainId;
     use sp_runtime::generic::{Era, SignedPayload};
-    use sp_runtime::traits::{AccountIdConversion, TransactionExtension};
+    use sp_runtime::traits::{AccountIdConversion, Hash as _, TransactionExtension};
     use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
     use sp_runtime::{BuildStorage, MultiAddress};
+    use sp_subspace_mmr::{ConsensusChainMmrLeafProof, LeafDataV0, MmrProofVerifier as _};
     use subspace_runtime_primitives::extension::{
         BalanceTransferCheckExtension, SmallOrderEd25519CheckExtension,
     };
@@ -2208,5 +2209,40 @@ mod tests {
             );
             assert_eq!(result, Err(InvalidTransaction::BadSigner.into()));
         });
+    }
+
+    /// Trailing bytes in the opaque MMR leaf don't change the verification result.
+    #[test]
+    fn mmr_leaf_is_re_encoded_before_hashing() {
+        let leaf = mmr::Leaf::V0(LeafDataV0 {
+            block_number: 0,
+            block_hash: H256::repeat_byte(1),
+            state_root: H256::repeat_byte(2),
+            extrinsics_root: H256::repeat_byte(3),
+        });
+        let sibling = H256::repeat_byte(4);
+        let mmr_root = mmr::Hashing::hash(&(mmr::Hashing::hash(&leaf.encode()), sibling).encode());
+        let verify = |opaque_mmr_leaf| {
+            MmrProofVerifier::verify_proof_stateless(
+                mmr_root,
+                ConsensusChainMmrLeafProof {
+                    consensus_block_number: 2,
+                    consensus_block_hash: H256::default(),
+                    opaque_mmr_leaf,
+                    proof: mmr::LeafProof {
+                        leaf_indices: vec![0],
+                        leaf_count: 2,
+                        items: vec![sibling],
+                    },
+                },
+            )
+        };
+
+        let opaque_leaf = mmr::EncodableOpaqueLeaf::from_leaf(&leaf);
+        let mut opaque_leaf_with_trailing_byte = opaque_leaf.clone();
+        opaque_leaf_with_trailing_byte.0.push(0);
+
+        assert_eq!(verify(opaque_leaf), Some(leaf.clone()));
+        assert_eq!(verify(opaque_leaf_with_trailing_byte), Some(leaf));
     }
 }
