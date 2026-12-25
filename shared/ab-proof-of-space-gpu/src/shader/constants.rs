@@ -1,3 +1,5 @@
+use crate::shader::types::PositionR;
+
 // TODO: Replace this constant with usage of `PosProof::K` after
 //  https://github.com/Rust-GPU/rust-gpu/pull/249 is merged
 pub(super) const K: u8 = 20;
@@ -18,8 +20,14 @@ const {
 /// The first table has exactly [`TABLE_1_SIZE`] entries, for which this is checked below. The size
 /// of other tables is random. Up to `1.1 * TABLE_1_SIZE` entries this still holds with probability
 /// of at least `1 - 2^-128`, and even for the largest possible size, where every pair of buckets
-/// produces [`REDUCED_MATCHES_COUNT`] matches, with probability of at least `1 - 2^-95`.
-pub const MAX_BUCKET_SIZE: usize = 512;
+/// produces [`REDUCED_MATCHES_COUNT`] matches, with probability of at least `1 - 2^-123`.
+///
+/// Intentionally not a power of two. All buckets are filled at about the same rate, so with a
+/// distance of 4096 bytes between them concurrent writes would mostly differ in higher bits of the
+/// address, while GPUs may select a cache and memory channel using lower ones. AMD GPUs switch to
+/// the next channel every 256 bytes, so the size of a bucket is an odd multiple of that. This way
+/// adjacent buckets start in different channels and are still aligned to the cache line size.
+pub const MAX_BUCKET_SIZE: usize = 544;
 pub(super) const BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS: u8 = 128;
 /// Reducing bucket size for better performance.
 ///
@@ -128,4 +136,6 @@ pub(super) const fn binomial_upper_bound(
 
 const {
     assert!(MAX_BUCKET_SIZE >= bucket_size_upper_bound(K, BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS));
+    // Must be an odd multiple of 256 bytes, see description of the constant
+    assert!((MAX_BUCKET_SIZE * size_of::<PositionR>()) % 512 == 256);
 }

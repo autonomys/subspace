@@ -1,5 +1,6 @@
 use crate::shader::constants::{K, MAX_BUCKET_SIZE, NUM_BUCKETS, REDUCED_BUCKET_SIZE, y_size_bits};
 use crate::shader::select_shader_features_limits;
+use crate::shader::sort_buckets::SORTED_BUCKET_SIZE;
 use crate::shader::types::{Position, PositionExt, PositionR, Y};
 use chacha20::ChaCha8Rng;
 use futures::executor::block_on;
@@ -38,7 +39,7 @@ fn sort_buckets_gpu() {
 
     // Less than the number of elements written after sorting, so that some of them are sentinels
     let reduced_last_bucket_size = REDUCED_BUCKET_SIZE as u32 - 10;
-    let mut bucket_sizes = Box::new([MAX_BUCKET_SIZE as u32; NUM_BUCKETS]);
+    let mut bucket_sizes = Box::new([SORTED_BUCKET_SIZE as u32; NUM_BUCKETS]);
     *bucket_sizes.last_mut().unwrap() = reduced_last_bucket_size;
 
     let Some(actual_output) = block_on(sort_buckets(&bucket_sizes, &buckets)) else {
@@ -50,7 +51,7 @@ fn sort_buckets_gpu() {
         *entry = PositionR::SENTINEL;
     }
     for bucket in &mut expected_output {
-        bucket.sort();
+        bucket[..SORTED_BUCKET_SIZE].sort();
     }
 
     for (bucket_index, (expected, actual)) in

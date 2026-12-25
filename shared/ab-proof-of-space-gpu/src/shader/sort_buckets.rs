@@ -1,7 +1,10 @@
 #[cfg(all(test, not(miri), not(target_arch = "spirv")))]
 mod gpu_tests;
 
-use crate::shader::constants::{MAX_BUCKET_SIZE, NUM_BUCKETS, REDUCED_BUCKET_SIZE};
+use crate::shader::constants::{
+    BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS, K, MAX_BUCKET_SIZE, NUM_BUCKETS, REDUCED_BUCKET_SIZE,
+    bucket_size_upper_bound,
+};
 #[cfg(target_arch = "spirv")]
 use crate::shader::polyfills::ArrayIndexingPolyfill;
 use crate::shader::types::PositionR;
@@ -13,20 +16,29 @@ use spirv_std_nightly::spirv;
 //  https://github.com/Rust-GPU/rust-gpu/discussions/287 is resolved
 pub const WORKGROUP_SIZE: u32 = 256;
 
+/// Number of elements that are sorted, must be a power of two.
+///
+/// This is less than [`MAX_BUCKET_SIZE`], but the probability of a bucket having more elements is
+/// negligible too. They would be ignored.
+const SORTED_BUCKET_SIZE: usize = WORKGROUP_SIZE as usize * 2;
+
 const {
-    // This implementation assumes the following is true
-    assert!(MAX_BUCKET_SIZE == WORKGROUP_SIZE as usize * 2);
+    assert!(SORTED_BUCKET_SIZE.is_power_of_two());
+    assert!(SORTED_BUCKET_SIZE <= MAX_BUCKET_SIZE);
+    assert!(
+        SORTED_BUCKET_SIZE >= bucket_size_upper_bound(K, BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS)
+    );
 }
 
 /// # Safety
 /// `local_invocation_id` must be within `0..WORKGROUP_SIZE` range, `bit_position` must be within
-/// `0..MAX_BUCKET_SIZE.ilog2()` range.
+/// `0..SORTED_BUCKET_SIZE.ilog2()` range.
 #[inline(always)]
 unsafe fn perform_compare_swap<T, LessOrEqual>(
     local_invocation_id: u32,
     bit_position: u32,
     block_size: usize,
-    shared_bucket: &mut [T; MAX_BUCKET_SIZE],
+    shared_bucket: &mut [T; SORTED_BUCKET_SIZE],
     // TODO: Should have been just `fn()`, but https://github.com/Rust-GPU/rust-gpu/issues/452
     less_or_equal: LessOrEqual,
 ) where
@@ -47,19 +59,19 @@ unsafe fn perform_compare_swap<T, LessOrEqual>(
     let ascending = (a_offset & block_size) == 0;
 
     // Both offsets are `pair_id` with an extra bit inserted at `bit_position`. The number of
-    // possible values of `pair_id` is half of `MAX_BUCKET_SIZE`, hence offsets are always within
-    // `0..MAX_BUCKET_SIZE` range.
+    // possible values of `pair_id` is half of `SORTED_BUCKET_SIZE`, hence offsets are always within
+    // `0..SORTED_BUCKET_SIZE` range.
 
-    // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+    // SAFETY: Offset is within `0..SORTED_BUCKET_SIZE` range, see above
     let a = *unsafe { shared_bucket.get_unchecked(a_offset) };
-    // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+    // SAFETY: Offset is within `0..SORTED_BUCKET_SIZE` range, see above
     let b = *unsafe { shared_bucket.get_unchecked(b_offset) };
 
     // Only update when necessary
     if less_or_equal(&a, &b) != ascending {
-        // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+        // SAFETY: Offset is within `0..SORTED_BUCKET_SIZE` range, see above
         *unsafe { shared_bucket.get_unchecked_mut(a_offset) } = b;
-        // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+        // SAFETY: Offset is within `0..SORTED_BUCKET_SIZE` range, see above
         *unsafe { shared_bucket.get_unchecked_mut(b_offset) } = a;
     }
 }
@@ -69,7 +81,7 @@ unsafe fn perform_compare_swap<T, LessOrEqual>(
 #[inline(always)]
 unsafe fn sort_shared_bucket<T, LessOrEqual>(
     local_invocation_id: u32,
-    shared_bucket: &mut [T; MAX_BUCKET_SIZE],
+    shared_bucket: &mut [T; SORTED_BUCKET_SIZE],
     // TODO: Should have been just `fn()`, but https://github.com/Rust-GPU/rust-gpu/issues/452
     less_or_equal: LessOrEqual,
 ) where
@@ -77,12 +89,12 @@ unsafe fn sort_shared_bucket<T, LessOrEqual>(
     LessOrEqual: Fn(&T, &T) -> bool,
 {
     // Iterate over merger stages, doubling block_size each time
-    for merger_stage in 1..=MAX_BUCKET_SIZE.ilog2() {
+    for merger_stage in 1..=SORTED_BUCKET_SIZE.ilog2() {
         let block_size = 1 << merger_stage;
         // For each stage, process bit positions in reverse for bitonic comparisons
         for bit_position in (0..merger_stage).rev() {
             // SAFETY: `local_invocation_id` is guaranteed by function contract, `bit_position` is
-            // below `merger_stage`, which is at most `MAX_BUCKET_SIZE.ilog2()`
+            // below `merger_stage`, which is at most `SORTED_BUCKET_SIZE.ilog2()`
             unsafe {
                 perform_compare_swap(
                     local_invocation_id,
@@ -103,18 +115,19 @@ fn load_into_shared_bucket(
     local_invocation_id: u32,
     bucket_size: u32,
     bucket: &[PositionR; MAX_BUCKET_SIZE],
-    shared_bucket: &mut [PositionR; MAX_BUCKET_SIZE],
+    shared_bucket: &mut [PositionR; SORTED_BUCKET_SIZE],
 ) {
     for bucket_offset in
-        (local_invocation_id as usize..MAX_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
+        (local_invocation_id as usize..SORTED_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
     {
         let position_r = if bucket_offset < bucket_size as usize {
-            // SAFETY: `bucket_offset` is within `0..MAX_BUCKET_SIZE` range
+            // SAFETY: `bucket_offset` is within `0..SORTED_BUCKET_SIZE` range, which is not larger
+            // than `0..MAX_BUCKET_SIZE`
             *unsafe { bucket.get_unchecked(bucket_offset) }
         } else {
             PositionR::SENTINEL
         };
-        // SAFETY: `bucket_offset` is within `0..MAX_BUCKET_SIZE` range
+        // SAFETY: `bucket_offset` is within `0..SORTED_BUCKET_SIZE` range
         *unsafe { shared_bucket.get_unchecked_mut(bucket_offset) } = position_r;
     }
 }
@@ -123,10 +136,10 @@ fn load_into_shared_bucket(
 fn store_from_shared_bucket(
     local_invocation_id: u32,
     bucket: &mut [PositionR; MAX_BUCKET_SIZE],
-    shared_bucket: &[PositionR; MAX_BUCKET_SIZE],
+    shared_bucket: &[PositionR; SORTED_BUCKET_SIZE],
 ) {
     const {
-        assert!(REDUCED_BUCKET_SIZE <= MAX_BUCKET_SIZE);
+        assert!(REDUCED_BUCKET_SIZE <= SORTED_BUCKET_SIZE);
     }
 
     // The rest of the elements are never used
@@ -134,7 +147,7 @@ fn store_from_shared_bucket(
         (local_invocation_id as usize..REDUCED_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
     {
         // SAFETY: `bucket_offset` is within `0..REDUCED_BUCKET_SIZE` range, which is not larger
-        // than `0..MAX_BUCKET_SIZE`
+        // than `0..SORTED_BUCKET_SIZE`
         *unsafe { bucket.get_unchecked_mut(bucket_offset) } =
             *unsafe { shared_bucket.get_unchecked(bucket_offset) };
     }
@@ -149,7 +162,7 @@ unsafe fn sort_bucket_impl(
     bucket_size: u32,
     bucket: &[PositionR; MAX_BUCKET_SIZE],
     sorted_bucket: &mut [PositionR; MAX_BUCKET_SIZE],
-    shared_bucket: &mut [PositionR; MAX_BUCKET_SIZE],
+    shared_bucket: &mut [PositionR; SORTED_BUCKET_SIZE],
 ) {
     load_into_shared_bucket(local_invocation_id, bucket_size, bucket, shared_bucket);
 
@@ -186,7 +199,7 @@ pub unsafe fn sort_buckets(
          NUM_BUCKETS],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] sorted_buckets: &mut [[PositionR; MAX_BUCKET_SIZE];
              NUM_BUCKETS],
-    #[spirv(workgroup)] shared_bucket: &mut [PositionR; MAX_BUCKET_SIZE],
+    #[spirv(workgroup)] shared_bucket: &mut [PositionR; SORTED_BUCKET_SIZE],
 ) {
     let local_invocation_id = local_invocation_id.x;
     let workgroup_id = workgroup_id.x;
