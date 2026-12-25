@@ -6,10 +6,11 @@ mod gpu_tests;
 use crate::shader::compute_fn::compute_fn_impl;
 use crate::shader::constants::{
     BUCKET_SIZE_UPPER_BOUND_SECURITY_BITS, K, MAX_BUCKET_SIZE, NUM_BUCKETS, NUM_MATCH_BUCKETS,
-    NUM_S_BUCKETS, PARAM_BC, REDUCED_BUCKET_SIZE, REDUCED_MATCHES_COUNT, binomial_upper_bound,
-    num_buckets,
+    NUM_S_BUCKETS, PARAM_BC, REDUCED_MATCHES_COUNT, binomial_upper_bound, num_buckets,
 };
-use crate::shader::find_matches_in_buckets::{FindMatchesShared, find_matches_in_buckets_impl};
+use crate::shader::find_matches_in_buckets::{
+    FindMatchesShared, find_matches_in_buckets_impl, find_right_position,
+};
 #[cfg(target_arch = "spirv")]
 use crate::shader::polyfills::ArrayIndexingPolyfill;
 use crate::shader::types::{Match, Metadata, Position, PositionR, Y};
@@ -111,26 +112,7 @@ unsafe fn compute_f7_into_buckets_inner(
     let left_position = left_position_r.position;
     let left_r = left_position_r.r.get();
 
-    // Repurpose variable for two purposes to save on registers
-    let mut right_position_or_skip = positions_offset;
-    // TODO: More idiomatic version currently doesn't compile:
-    //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
-    #[expect(
-        clippy::needless_range_loop,
-        reason = "Intentional workaround for rust-gpu"
-    )]
-    for offset in 0..REDUCED_BUCKET_SIZE {
-        let position_r = right_bucket[offset];
-        if position_r.r.get() == r_target {
-            if right_position_or_skip == 0 {
-                right_position_or_skip = position_r.position;
-                break;
-            }
-
-            right_position_or_skip -= 1;
-        }
-    }
-    let right_position = right_position_or_skip;
+    let right_position = find_right_position(right_bucket, r_target, positions_offset);
 
     // TODO: Correct version currently doesn't compile:
     //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043

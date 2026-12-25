@@ -72,6 +72,61 @@ pub struct FindMatchesShared {
     matches_counter: u32,
 }
 
+/// Find position of the right entry of a match.
+///
+/// `positions_offset` is `0` for the first entry with `r_target` in the right bucket and `1` for
+/// the second one, such entry must exist.
+///
+/// All entries of a chunk are compared before deciding whether to stop, so they can be loaded
+/// together. Deciding after each entry would mean waiting for every entry to be loaded separately.
+/// All invocations read the same entries, which some GPUs only do once per subgroup.
+#[inline(always)]
+pub(super) fn find_right_position(
+    // TODO: These should use `REDUCED_BUCKET_SIZE`, but it currently doesn't compile:
+    //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
+    right_bucket: &[PositionR; MAX_BUCKET_SIZE],
+    r_target: u32,
+    positions_offset: u32,
+) -> Position {
+    const CHUNK_SIZE: usize = 8;
+
+    const {
+        assert!(REDUCED_BUCKET_SIZE.is_multiple_of(CHUNK_SIZE));
+    }
+
+    let mut entries_to_skip = positions_offset;
+    let mut right_offset = 0;
+    for chunk_index in 0..REDUCED_BUCKET_SIZE / CHUNK_SIZE {
+        let chunk_offset = chunk_index * CHUNK_SIZE;
+
+        // Each bit corresponds to an entry of the chunk and is set if the entry has `r_target`. For
+        // example, `0b0010_0100` means that entries `2` and `5` do.
+        let mut matching_entries = 0_u32;
+        for offset in 0..CHUNK_SIZE {
+            let r = right_bucket[chunk_offset + offset].r;
+            matching_entries |= u32::from(r.get() == r_target) << offset;
+        }
+
+        let num_matching_entries = matching_entries.count_ones();
+        // Check if the entry is in this chunk
+        if num_matching_entries > entries_to_skip {
+            if entries_to_skip == 1 {
+                // Clear the lowest set bit to skip the first entry, `0b0010_0100` becomes
+                // `0b0010_0000`
+                matching_entries &= matching_entries - 1;
+            }
+            // The lowest set bit corresponds to the entry, which is `2` for `0b0010_0100` and `5`
+            // for `0b0010_0000`
+            right_offset = chunk_offset + matching_entries.trailing_zeros() as usize;
+            break;
+        }
+        // The first entry might be in this chunk and the second one in one of the following chunks
+        entries_to_skip -= num_matching_entries;
+    }
+
+    right_bucket[right_offset].position
+}
+
 // TODO: Reuse code from `ab-proof-of-space` after https://github.com/Rust-GPU/rust-gpu/pull/249 and
 //  https://github.com/Rust-GPU/rust-gpu/discussions/301
 /// Returns the number of matches found.

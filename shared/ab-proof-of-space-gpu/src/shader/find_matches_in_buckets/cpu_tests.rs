@@ -1,11 +1,12 @@
+use crate::shader::constants::{MAX_BUCKET_SIZE, PARAM_BC, REDUCED_BUCKET_SIZE};
 #[cfg(all(not(miri), not(target_arch = "spirv")))]
-use crate::shader::constants::{MAX_BUCKET_SIZE, PARAM_M, REDUCED_MATCHES_COUNT};
-use crate::shader::constants::{PARAM_BC, REDUCED_BUCKET_SIZE};
+use crate::shader::constants::{PARAM_M, REDUCED_MATCHES_COUNT};
 #[cfg(all(not(miri), not(target_arch = "spirv")))]
 use crate::shader::find_matches_in_buckets::LeftTarget;
+use crate::shader::find_matches_in_buckets::find_right_position;
 #[cfg(all(not(miri), not(target_arch = "spirv")))]
-use crate::shader::types::{Match, PositionR};
-use crate::shader::types::{Position, PositionExt};
+use crate::shader::types::Match;
+use crate::shader::types::{Position, PositionExt, PositionR, R};
 #[cfg(all(not(miri), not(target_arch = "spirv")))]
 use std::mem::MaybeUninit;
 
@@ -152,4 +153,24 @@ pub(in super::super) fn find_matches_in_buckets_correct<'a>(
         unsafe { matches[..next_match_index.min(REDUCED_MATCHES_COUNT)].assume_init_ref() },
         rmap,
     )
+}
+
+#[test]
+fn find_right_position_of_both_entries() {
+    // The same chunk, adjacent chunks, the first and the last entry
+    for (r, first_offset, second_offset) in
+        [(1, 9, 12), (2, 23, 24), (3, 0, REDUCED_BUCKET_SIZE - 1)]
+    {
+        let mut right_bucket = [PositionR::SENTINEL; MAX_BUCKET_SIZE];
+        for (offset, position) in [(first_offset, 100), (second_offset, 200)] {
+            right_bucket[offset] = PositionR {
+                position: Position::from_u32(position),
+                // SAFETY: `r` is within `0..PARAM_BC` range
+                r: unsafe { R::new(r) },
+            };
+        }
+
+        assert_eq!(find_right_position(&right_bucket, r, 0), 100);
+        assert_eq!(find_right_position(&right_bucket, r, 1), 200);
+    }
 }
