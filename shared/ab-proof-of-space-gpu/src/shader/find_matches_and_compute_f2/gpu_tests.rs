@@ -5,7 +5,7 @@ use crate::shader::constants::{
 use crate::shader::find_matches_and_compute_f2::cpu_tests::find_matches_and_compute_f2_correct;
 use crate::shader::find_matches_and_compute_f2::{PARENT_TABLE_NUMBER, TABLE_NUMBER};
 use crate::shader::select_shader_features_limits;
-use crate::shader::types::{Metadata, Position, PositionExt, PositionR, Y};
+use crate::shader::types::{Position, PositionExt, PositionR, Y};
 use chacha20::ChaCha8Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use futures::executor::block_on;
@@ -60,7 +60,7 @@ fn find_matches_and_compute_f2_gpu() {
         unsafe { Box::from_raw(ptr.cast::<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>()) }
     };
 
-    let Some((actual_bucket_sizes, actual_buckets, actual_positions, actual_metadatas)) =
+    let Some((actual_bucket_sizes, actual_buckets, actual_positions)) =
         block_on(find_matches_and_compute_f2(&parent_buckets))
     else {
         panic!("No compatible device detected, can't run tests");
@@ -76,21 +76,13 @@ fn find_matches_and_compute_f2_gpu() {
         )
         .assume_init()
     };
-    // SAFETY: Contents is `MaybeUninit`
-    let mut expected_metadatas = unsafe {
-        Box::<[[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>::new_uninit()
-            .assume_init()
-    };
     let expected_buckets = find_matches_and_compute_f2_correct::<TABLE_NUMBER, PARENT_TABLE_NUMBER>(
         &parent_buckets,
         &mut expected_buckets,
         &mut expected_positions,
-        &mut expected_metadatas,
     );
 
-    let expected_metadatas = expected_metadatas.as_flattened();
     let expected_positions = expected_positions.as_flattened();
-    let actual_metadatas = actual_metadatas.as_flattened();
     let actual_positions = actual_positions.as_flattened();
 
     for (bucket_index, (expected_bucket, (&actual_bucket_size, actual_bucket))) in expected_buckets
@@ -128,12 +120,6 @@ fn find_matches_and_compute_f2_gpu() {
 
                 assert_eq!(
                     // SAFETY: Non-sentinel positions are always initialized
-                    unsafe { expected_metadatas[position as usize].assume_init() },
-                    actual_metadatas[position as usize],
-                    "bucket_index={bucket_index}, index={index}"
-                );
-                assert_eq!(
-                    // SAFETY: Non-sentinel positions are always initialized
                     unsafe { expected_positions[position as usize].assume_init() },
                     actual_positions[position as usize],
                     "bucket_index={bucket_index}, index={index}"
@@ -149,7 +135,6 @@ async fn find_matches_and_compute_f2(
     Box<[u32; NUM_BUCKETS]>,
     Box<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>,
     Box<[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
-    Box<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
 )> {
     let backends = Backends::from_env().unwrap_or(Backends::METAL | Backends::VULKAN);
     let instance = Instance::new(InstanceDescriptor {
@@ -202,7 +187,6 @@ async fn find_matches_and_compute_f2_adapter(
     Box<[u32; NUM_BUCKETS]>,
     Box<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>,
     Box<[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
-    Box<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
 )> {
     let (shader, required_features, required_limits) = select_shader_features_limits(&adapter)?;
 
@@ -253,16 +237,6 @@ async fn find_matches_and_compute_f2_adapter(
             },
             BindGroupLayoutEntry {
                 binding: 3,
-                count: None,
-                visibility: ShaderStages::COMPUTE,
-                ty: BindingType::Buffer {
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                    ty: BufferBindingType::Storage { read_only: false },
-                },
-            },
-            BindGroupLayoutEntry {
-                binding: 4,
                 count: None,
                 visibility: ShaderStages::COMPUTE,
                 ty: BindingType::Buffer {
@@ -347,20 +321,6 @@ async fn find_matches_and_compute_f2_adapter(
         mapped_at_creation: false,
     });
 
-    let metadatas_host = device.create_buffer(&BufferDescriptor {
-        label: None,
-        size: size_of::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>() as BufferAddress,
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let metadatas_gpu = device.create_buffer(&BufferDescriptor {
-        label: None,
-        size: metadatas_host.size(),
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-
     let bind_group = device.create_bind_group(&BindGroupDescriptor {
         label: None,
         layout: &bind_group_layout,
@@ -380,10 +340,6 @@ async fn find_matches_and_compute_f2_adapter(
             BindGroupEntry {
                 binding: 3,
                 resource: positions_gpu.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 4,
-                resource: metadatas_gpu.as_entire_binding(),
             },
         ],
     });
@@ -406,12 +362,10 @@ async fn find_matches_and_compute_f2_adapter(
     );
     encoder.copy_buffer_to_buffer(&buckets_gpu, 0, &buckets_host, 0, buckets_host.size());
     encoder.copy_buffer_to_buffer(&positions_gpu, 0, &positions_host, 0, positions_host.size());
-    encoder.copy_buffer_to_buffer(&metadatas_gpu, 0, &metadatas_host, 0, metadatas_host.size());
 
     encoder.map_buffer_on_submit(&bucket_sizes_host, MapMode::Read, .., |r| r.unwrap());
     encoder.map_buffer_on_submit(&buckets_host, MapMode::Read, .., |r| r.unwrap());
     encoder.map_buffer_on_submit(&positions_host, MapMode::Read, .., |r| r.unwrap());
-    encoder.map_buffer_on_submit(&metadatas_host, MapMode::Read, .., |r| r.unwrap());
 
     queue.submit([encoder.finish()]);
 
@@ -490,35 +444,9 @@ async fn find_matches_and_compute_f2_adapter(
             Box::from_raw(ptr.cast::<[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>())
         }
     };
-    let metadatas = {
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "The pointer is to correctly initialized and aligned memory"
-        )]
-        let metadatas_host_ptr = metadatas_host
-            .get_mapped_range(..)
-            .unwrap()
-            .as_ptr()
-            .cast::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>();
-        // SAFETY: The pointer points to correctly initialized and aligned memory
-        let metadatas_ref = unsafe { &*metadatas_host_ptr };
-
-        // SAFETY: Contents is `MaybeUninit`
-        let mut metadatas = unsafe {
-            Box::<[MaybeUninit<[Metadata; REDUCED_MATCHES_COUNT]>; NUM_MATCH_BUCKETS]>::new_uninit()
-                .assume_init()
-        };
-        metadatas.write_copy_of_slice(metadatas_ref);
-        // SAFETY: Just initialized
-        unsafe {
-            let ptr = Box::into_raw(metadatas);
-            Box::from_raw(ptr.cast::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>())
-        }
-    };
     bucket_sizes_host.unmap();
     buckets_host.unmap();
     positions_host.unmap();
-    metadatas_host.unmap();
 
-    Some((bucket_sizes, buckets, positions, metadatas))
+    Some((bucket_sizes, buckets, positions))
 }

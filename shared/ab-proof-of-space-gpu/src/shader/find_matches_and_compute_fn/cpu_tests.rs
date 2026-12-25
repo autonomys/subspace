@@ -11,13 +11,18 @@ pub(super) fn find_matches_and_compute_fn_correct<
     'a,
     const TABLE_NUMBER: u8,
     const PARENT_TABLE_NUMBER: u8,
+    ParentMetadata,
 >(
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
-    parent_metadatas: &[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
+    parent_metadatas: &[[ParentMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     buckets: &'a mut [[MaybeUninit<PositionR>; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     positions: &mut [[MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     metadatas: &mut [[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
-) -> &'a [[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS] {
+) -> &'a [[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]
+where
+    ParentMetadata: Copy,
+    Metadata: From<ParentMetadata>,
+{
     let parent_metadatas = parent_metadatas.as_flattened();
     let mut matches = [MaybeUninit::uninit(); _];
 
@@ -61,8 +66,8 @@ pub(super) fn find_matches_and_compute_fn_correct<
             let right_metadata = parent_metadatas[right_position as usize];
             let (y, metadata) = correct_compute_fn::<TABLE_NUMBER, PARENT_TABLE_NUMBER>(
                 Y::from(left_bucket_base + left_r),
-                left_metadata,
-                right_metadata,
+                Metadata::from(left_metadata),
+                Metadata::from(right_metadata),
             );
             let (bucket_index, r) = y.into_bucket_index_and_r();
 

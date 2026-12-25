@@ -15,16 +15,12 @@ pub(super) fn find_matches_and_compute_f2_correct<
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     buckets: &'a mut [[MaybeUninit<PositionR>; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     positions: &mut [[MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
-    metadatas: &mut [[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
 ) -> &'a [[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS] {
     let mut matches = [MaybeUninit::uninit(); _];
 
     let mut bucket_offsets = [0_u16; NUM_BUCKETS];
-    for (left_bucket_index, (([left_bucket, right_bucket], positions), metadatas)) in parent_buckets
-        .array_windows()
-        .zip(positions)
-        .zip(metadatas)
-        .enumerate()
+    for (left_bucket_index, ([left_bucket, right_bucket], positions)) in
+        parent_buckets.array_windows().zip(positions).enumerate()
     {
         let left_bucket_base = left_bucket_index as u32 * u32::from(PARAM_BC);
         let metadatas_offset = (left_bucket_index * REDUCED_MATCHES_COUNT) as u32;
@@ -36,9 +32,7 @@ pub(super) fn find_matches_and_compute_f2_correct<
             &mut matches,
         );
 
-        for (index, ((m, match_positions), match_metadata)) in
-            matches.iter().zip(positions).zip(metadatas).enumerate()
-        {
+        for (index, (m, match_positions)) in matches.iter().zip(positions).enumerate() {
             let (bucket_offset, r_target, positions_offset) = m.split();
 
             let left_position_r = left_bucket[bucket_offset as usize];
@@ -59,6 +53,8 @@ pub(super) fn find_matches_and_compute_f2_correct<
                 left_metadata,
                 right_metadata,
             );
+            // Metadata is not stored, it must be possible to derive it from positions
+            assert_eq!(metadata, Metadata::from([left_position, right_position]));
             let (bucket_index, r) = y.into_bucket_index_and_r();
 
             // SAFETY: Bucket is obtained using division by `PARAM_BC` and fits by definition
@@ -72,7 +68,6 @@ pub(super) fn find_matches_and_compute_f2_correct<
                     r,
                 });
                 match_positions.write([left_position, right_position]);
-                match_metadata.write(metadata);
                 *bucket_offset += 1;
             }
         }

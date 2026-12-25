@@ -5,10 +5,10 @@ use crate::shader::constants::{
 };
 use crate::shader::find_matches_and_compute_f7::cpu_tests::find_matches_and_compute_f7_correct;
 use crate::shader::find_matches_and_compute_f7::{
-    NUM_ELEMENTS_PER_S_BUCKET, ProofTargets, TABLE_NUMBER,
+    NUM_ELEMENTS_PER_S_BUCKET, PARENT_TABLE_NUMBER, ProofTargets,
 };
 use crate::shader::select_shader_features_limits;
-use crate::shader::types::{Metadata, Position, PositionExt, PositionR, Y};
+use crate::shader::types::{CompactMetadata, Position, PositionExt, PositionR, Y};
 use chacha20::ChaCha8Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use futures::executor::block_on;
@@ -65,18 +65,22 @@ fn find_matches_and_compute_f7_gpu() {
     let parent_metadatas = {
         // SAFETY: Contents is `MaybeUninit`
         let mut parent_metadatas = unsafe {
-            Box::<[[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>::new_uninit()
+            Box::<[[MaybeUninit<CompactMetadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>::new_uninit()
                 .assume_init()
         };
         for metadata in parent_metadatas.as_flattened_mut() {
-            metadata.write(random_metadata::<TABLE_NUMBER>(&mut rng));
+            metadata.write(CompactMetadata::from(
+                random_metadata::<PARENT_TABLE_NUMBER>(&mut rng),
+            ));
         }
 
         let ptr = Box::into_raw(parent_metadatas);
 
         // SAFETY: Just initialized
         unsafe {
-            Box::from_raw(ptr.cast::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>())
+            Box::from_raw(
+                ptr.cast::<[[CompactMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>(),
+            )
         }
     };
 
@@ -134,7 +138,7 @@ fn find_matches_and_compute_f7_gpu() {
 
 async fn find_matches_and_compute_f7(
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
-    parent_metadatas: &[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
+    parent_metadatas: &[[CompactMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
 ) -> Option<(
     Box<[u32; NUM_S_BUCKETS]>,
     Box<[[ProofTargets; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS]>,
@@ -186,7 +190,7 @@ async fn find_matches_and_compute_f7(
 
 async fn find_matches_and_compute_f7_adapter(
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
-    parent_metadatas: &[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
+    parent_metadatas: &[[CompactMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     adapter: Adapter,
 ) -> Option<(
     Box<[u32; NUM_S_BUCKETS]>,

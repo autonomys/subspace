@@ -50,7 +50,6 @@ unsafe fn compute_f2_into_buckets_inner(
     bucket_sizes: &mut [u32; NUM_BUCKETS],
     buckets: &mut [[MaybeUninit<PositionR>; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     positions: &mut [MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT],
-    metadatas: &mut [MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT],
 ) {
     // SAFETY: Guaranteed by function contract
     let (bucket_offset, r_target, positions_offset) =
@@ -66,7 +65,8 @@ unsafe fn compute_f2_into_buckets_inner(
     let left_metadata = Metadata::from(left_position);
     let right_metadata = Metadata::from(right_position);
 
-    let (y, metadata) = compute_fn_impl::<TABLE_NUMBER, PARENT_TABLE_NUMBER>(
+    // Metadata is not stored, it is the same as positions written below
+    let (y, _metadata) = compute_fn_impl::<TABLE_NUMBER, PARENT_TABLE_NUMBER>(
         Y::from(left_bucket_base + left_r),
         left_metadata,
         right_metadata,
@@ -90,8 +90,6 @@ unsafe fn compute_f2_into_buckets_inner(
     );
 
     positions[index as usize].write([left_position, right_position]);
-
-    metadatas[index as usize].write(metadata);
 }
 
 /// # Safety
@@ -114,7 +112,6 @@ unsafe fn compute_f2_into_buckets(
     bucket_sizes: &mut [u32; NUM_BUCKETS],
     buckets: &mut [[MaybeUninit<PositionR>; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     positions: &mut [MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT],
-    metadatas: &mut [MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT],
 ) {
     let left_bucket_base = left_bucket_index * u32::from(PARAM_BC);
     let metadatas_offset = left_bucket_index * REDUCED_MATCHES_COUNT as u32;
@@ -137,7 +134,6 @@ unsafe fn compute_f2_into_buckets(
                 bucket_sizes,
                 buckets,
                 positions,
-                metadatas,
             );
         }
         if ((local_invocation_id + WORKGROUP_SIZE) as usize) < matches_count {
@@ -151,13 +147,13 @@ unsafe fn compute_f2_into_buckets(
                 bucket_sizes,
                 buckets,
                 positions,
-                metadatas,
             );
         }
     }
 }
 
-/// This is similar to `find_matches_and_compute_fn`, but it doesn't use any parent table metadata.
+/// This is similar to `find_matches_and_compute_fn`, but it doesn't use any parent table metadata
+/// and doesn't write metadata either, since it can be derived from `positions`.
 ///
 /// Buckets need to be sorted by position afterward due to concurrent writes that do not have
 /// deterministic order. Content of the bucket beyond the size specified in `bucket_sizes` is
@@ -180,8 +176,6 @@ pub unsafe fn find_matches_and_compute_f2(
              NUM_BUCKETS],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] positions: &mut [[MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT];
              NUM_MATCH_BUCKETS],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] metadatas: &mut [[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT];
-             NUM_MATCH_BUCKETS],
     #[spirv(workgroup)] matches: &mut [MaybeUninit<Match>; REDUCED_MATCHES_COUNT],
     #[spirv(workgroup)] shared: &mut FindMatchesShared,
 ) {
@@ -192,7 +186,6 @@ pub unsafe fn find_matches_and_compute_f2(
     let left_bucket = &parent_buckets[left_bucket_index];
     let right_bucket = &parent_buckets[left_bucket_index + 1];
     let positions = &mut positions[left_bucket_index];
-    let metadatas = &mut metadatas[left_bucket_index];
     let left_bucket_index = left_bucket_index as u32;
 
     // TODO: Truncate buckets to reduced size here once it compiles:
@@ -221,7 +214,6 @@ pub unsafe fn find_matches_and_compute_f2(
             bucket_sizes,
             buckets,
             positions,
-            metadatas,
         );
     }
 }

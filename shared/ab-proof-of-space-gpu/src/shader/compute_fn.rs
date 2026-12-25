@@ -15,7 +15,7 @@ const fn y_size_bits(k: u8) -> u32 {
 // TODO: Reuse code from `ab-proof-of-space` after https://github.com/Rust-GPU/rust-gpu/pull/249 and
 //  https://github.com/Rust-GPU/rust-gpu/discussions/301
 /// Metadata size in bits
-const fn metadata_size_bits(k: u8, table_number: u8) -> u32 {
+pub(super) const fn metadata_size_bits(k: u8, table_number: u8) -> u32 {
     k as u32
         * match table_number {
             1 => 1,

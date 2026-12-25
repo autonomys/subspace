@@ -7,12 +7,12 @@ use crate::shader::find_matches_and_compute_f7::{
     NUM_ELEMENTS_PER_S_BUCKET, PARENT_TABLE_NUMBER, TABLE_NUMBER,
 };
 use crate::shader::find_matches_in_buckets::cpu_tests::find_matches_in_buckets_correct;
-use crate::shader::types::{Metadata, Position, PositionExt, PositionR, Y};
-use std::mem::MaybeUninit;
+use crate::shader::types::{CompactMetadata, Metadata, Position, PositionExt, PositionR, Y};
+use core::mem::MaybeUninit;
 
 pub(super) fn find_matches_and_compute_f7_correct<'a>(
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
-    parent_metadatas: &[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
+    parent_metadatas: &[[CompactMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_6_proof_targets: &mut [[MaybeUninit<[Position; 2]>; NUM_ELEMENTS_PER_S_BUCKET];
              NUM_S_BUCKETS],
 ) -> &'a [[[Position; 2]; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS] {
@@ -53,8 +53,8 @@ pub(super) fn find_matches_and_compute_f7_correct<'a>(
             let right_metadata = parent_metadatas[right_position as usize];
             let (y, _) = correct_compute_fn::<TABLE_NUMBER, PARENT_TABLE_NUMBER>(
                 Y::from(left_bucket_base + left_r),
-                left_metadata,
-                right_metadata,
+                Metadata::from(left_metadata),
+                Metadata::from(right_metadata),
             );
 
             // Subspace's little-endian s-bucket convention: only entries with zero low bits are

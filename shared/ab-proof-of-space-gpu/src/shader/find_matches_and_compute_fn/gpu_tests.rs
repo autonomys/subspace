@@ -5,12 +5,12 @@ use crate::shader::constants::{
 };
 use crate::shader::find_matches_and_compute_fn::cpu_tests::find_matches_and_compute_fn_correct;
 use crate::shader::select_shader_features_limits;
-use crate::shader::types::{Metadata, Position, PositionExt, PositionR, Y};
+use crate::shader::types::{CompactMetadata, Metadata, Position, PositionExt, PositionR, Y};
 use chacha20::ChaCha8Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use futures::executor::block_on;
 use std::mem::MaybeUninit;
-use std::{iter, slice};
+use std::{array, iter, slice};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
     Adapter, BackendOptions, Backends, BindGroupDescriptor, BindGroupEntry,
@@ -23,25 +23,41 @@ use wgpu::{
 
 #[test]
 fn find_matches_and_compute_f3_gpu() {
-    find_matches_and_compute_fn_gpu::<3, 2>();
+    find_matches_and_compute_fn_gpu::<3, 2, _, Metadata>(|rng| {
+        // Metadata of the second table is derived from its positions
+        array::from_fn::<_, 2, _>(|_| Position::from_u32(rng.next_u32() % TABLE_1_SIZE))
+    });
 }
 
 #[test]
 fn find_matches_and_compute_f4_gpu() {
-    find_matches_and_compute_fn_gpu::<4, 3>();
+    find_matches_and_compute_fn_gpu::<4, 3, _, Metadata>(random_metadata::<3>);
 }
 
 #[test]
 fn find_matches_and_compute_f5_gpu() {
-    find_matches_and_compute_fn_gpu::<5, 4>();
+    find_matches_and_compute_fn_gpu::<5, 4, _, CompactMetadata>(random_metadata::<4>);
 }
 
 #[test]
 fn find_matches_and_compute_f6_gpu() {
-    find_matches_and_compute_fn_gpu::<6, 5>();
+    find_matches_and_compute_fn_gpu::<6, 5, _, CompactMetadata>(|rng| {
+        CompactMetadata::from(random_metadata::<5>(rng))
+    });
 }
 
-fn find_matches_and_compute_fn_gpu<const TABLE_NUMBER: u8, const PARENT_TABLE_NUMBER: u8>() {
+fn find_matches_and_compute_fn_gpu<
+    const TABLE_NUMBER: u8,
+    const PARENT_TABLE_NUMBER: u8,
+    ParentMetadata,
+    OutputMetadata,
+>(
+    random_parent_metadata: fn(&mut ChaCha8Rng) -> ParentMetadata,
+) where
+    ParentMetadata: Copy,
+    OutputMetadata: Copy + PartialEq,
+    Metadata: From<ParentMetadata> + From<OutputMetadata>,
+{
     let mut rng = ChaCha8Rng::from_seed(Default::default());
 
     // Generate `y`s within `0..PARAM_BC*NUM_BUCKETS` range to fill the first `NUM_BUCKETS` buckets
@@ -81,23 +97,28 @@ fn find_matches_and_compute_fn_gpu<const TABLE_NUMBER: u8, const PARENT_TABLE_NU
     let parent_metadatas = {
         // SAFETY: Contents is `MaybeUninit`
         let mut parent_metadatas = unsafe {
-            Box::<[[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>::new_uninit()
+            Box::<[[MaybeUninit<ParentMetadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>::new_uninit()
                 .assume_init()
         };
         for metadata in parent_metadatas.as_flattened_mut() {
-            metadata.write(random_metadata::<TABLE_NUMBER>(&mut rng));
+            metadata.write(random_parent_metadata(&mut rng));
         }
 
         let ptr = Box::into_raw(parent_metadatas);
 
         // SAFETY: Just initialized
         unsafe {
-            Box::from_raw(ptr.cast::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>())
+            Box::from_raw(
+                ptr.cast::<[[ParentMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>(),
+            )
         }
     };
 
     let Some((actual_bucket_sizes, actual_buckets, actual_positions, actual_metadatas)) = block_on(
-        find_matches_and_compute_fn::<TABLE_NUMBER>(&parent_buckets, &parent_metadatas),
+        find_matches_and_compute_fn::<TABLE_NUMBER, _, OutputMetadata>(
+            &parent_buckets,
+            &parent_metadatas,
+        ),
     ) else {
         panic!("No compatible device detected, can't run tests");
     };
@@ -117,13 +138,14 @@ fn find_matches_and_compute_fn_gpu<const TABLE_NUMBER: u8, const PARENT_TABLE_NU
         Box::<[[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>::new_uninit()
             .assume_init()
     };
-    let expected_buckets = find_matches_and_compute_fn_correct::<TABLE_NUMBER, PARENT_TABLE_NUMBER>(
-        &parent_buckets,
-        &parent_metadatas,
-        &mut expected_buckets,
-        &mut expected_positions,
-        &mut expected_metadatas,
-    );
+    let expected_buckets =
+        find_matches_and_compute_fn_correct::<TABLE_NUMBER, PARENT_TABLE_NUMBER, _>(
+            &parent_buckets,
+            &parent_metadatas,
+            &mut expected_buckets,
+            &mut expected_positions,
+            &mut expected_metadatas,
+        );
 
     let expected_metadatas = expected_metadatas.as_flattened();
     let expected_positions = expected_positions.as_flattened();
@@ -166,7 +188,7 @@ fn find_matches_and_compute_fn_gpu<const TABLE_NUMBER: u8, const PARENT_TABLE_NU
                 assert_eq!(
                     // SAFETY: Non-sentinel positions are always initialized
                     unsafe { expected_metadatas[position as usize].assume_init() },
-                    actual_metadatas[position as usize],
+                    Metadata::from(actual_metadatas[position as usize]),
                     "bucket_index={bucket_index}, index={index}"
                 );
                 assert_eq!(
@@ -180,15 +202,18 @@ fn find_matches_and_compute_fn_gpu<const TABLE_NUMBER: u8, const PARENT_TABLE_NU
     }
 }
 
-async fn find_matches_and_compute_fn<const TABLE_NUMBER: u8>(
+async fn find_matches_and_compute_fn<const TABLE_NUMBER: u8, ParentMetadata, OutputMetadata>(
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
-    parent_metadatas: &[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
+    parent_metadatas: &[[ParentMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
 ) -> Option<(
     Box<[u32; NUM_BUCKETS]>,
     Box<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>,
     Box<[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
-    Box<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
-)> {
+    Box<[[OutputMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
+)>
+where
+    OutputMetadata: Copy + PartialEq,
+{
     let backends = Backends::from_env().unwrap_or(Backends::METAL | Backends::VULKAN);
     let instance = Instance::new(InstanceDescriptor {
         backends,
@@ -204,11 +229,11 @@ async fn find_matches_and_compute_fn<const TABLE_NUMBER: u8>(
     for adapter in adapters {
         println!("Testing adapter {:?}", adapter.get_info());
 
-        let Some(mut adapter_result) = find_matches_and_compute_fn_adapter::<TABLE_NUMBER>(
-            parent_buckets,
-            parent_metadatas,
-            adapter,
-        )
+        let Some(mut adapter_result) = find_matches_and_compute_fn_adapter::<
+            TABLE_NUMBER,
+            _,
+            OutputMetadata,
+        >(parent_buckets, parent_metadatas, adapter)
         .await
         else {
             continue;
@@ -237,16 +262,23 @@ async fn find_matches_and_compute_fn<const TABLE_NUMBER: u8>(
     result
 }
 
-async fn find_matches_and_compute_fn_adapter<const TABLE_NUMBER: u8>(
+async fn find_matches_and_compute_fn_adapter<
+    const TABLE_NUMBER: u8,
+    ParentMetadata,
+    OutputMetadata,
+>(
     parent_buckets: &[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS],
-    parent_metadatas: &[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
+    parent_metadatas: &[[ParentMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     adapter: Adapter,
 ) -> Option<(
     Box<[u32; NUM_BUCKETS]>,
     Box<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>,
     Box<[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
-    Box<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
-)> {
+    Box<[[OutputMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>,
+)>
+where
+    OutputMetadata: Copy + PartialEq,
+{
     let (shader, required_features, required_limits) = select_shader_features_limits(&adapter)?;
 
     let (device, queue) = adapter
@@ -414,7 +446,8 @@ async fn find_matches_and_compute_fn_adapter<const TABLE_NUMBER: u8>(
 
     let metadatas_host = device.create_buffer(&BufferDescriptor {
         label: None,
-        size: size_of::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>() as BufferAddress,
+        size: size_of::<[[OutputMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>()
+            as BufferAddress,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -560,28 +593,27 @@ async fn find_matches_and_compute_fn_adapter<const TABLE_NUMBER: u8>(
         }
     };
     let metadatas = {
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "The pointer is to correctly initialized and aligned memory"
-        )]
         let metadatas_host_ptr = metadatas_host
             .get_mapped_range(..)
             .unwrap()
             .as_ptr()
-            .cast::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>();
+            .cast::<[[OutputMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>(
+        );
         // SAFETY: The pointer points to correctly initialized and aligned memory
         let metadatas_ref = unsafe { &*metadatas_host_ptr };
 
         // SAFETY: Contents is `MaybeUninit`
         let mut metadatas = unsafe {
-            Box::<[MaybeUninit<[Metadata; REDUCED_MATCHES_COUNT]>; NUM_MATCH_BUCKETS]>::new_uninit()
+            Box::<[MaybeUninit<[OutputMetadata; REDUCED_MATCHES_COUNT]>; NUM_MATCH_BUCKETS]>::new_uninit()
                 .assume_init()
         };
         metadatas.write_copy_of_slice(metadatas_ref);
         // SAFETY: Just initialized
         unsafe {
             let ptr = Box::into_raw(metadatas);
-            Box::from_raw(ptr.cast::<[[Metadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>())
+            Box::from_raw(
+                ptr.cast::<[[OutputMetadata; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS]>(),
+            )
         }
     };
     bucket_sizes_host.unmap();
