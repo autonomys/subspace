@@ -4,8 +4,9 @@
 use futures::executor::block_on;
 use rand::prelude::*;
 use std::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
-use std::slice;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::AtomicBool;
+use std::{iter, panic, slice};
 use subspace_archiving::archiver::Archiver;
 use subspace_core_primitives::PublicKey;
 use subspace_core_primitives::pieces::{PieceOffset, Record};
@@ -300,10 +301,10 @@ impl RecordsEncoder for WgpuTestEncoder {
 
 /// Byte-identity gate: a sector plotted with wgpu (GPU) must be byte-for-byte identical to one
 /// plotted with the abundance CPU `ChiaV2Table`, so new GPU-plotted farms read and verify under the
-/// same CPU path. Skips when no GPU is available (e.g. CI runners without a GPU).
+/// same CPU path. Every available GPU is tested, fails when there are none.
 #[test]
 fn wgpu_plotted_sector_matches_cpu() {
-    let pieces_in_sector = 10;
+    let pieces_in_sector = 100;
     let sector_index = 0;
     let public_key = PublicKey::default();
 
@@ -338,24 +339,6 @@ fn wgpu_plotted_sector_matches_cpu() {
         min_sector_lifetime: HistorySize::from(NonZeroU64::new(4).unwrap()),
     };
 
-    // One queue is enough for the test; skip entirely when no GPU is present.
-    let Some(wgpu_device) = block_on(Device::enumerate(|_device_type| {
-        NonZeroU8::new(1).expect("Not zero; qed")
-    }))
-    .into_iter()
-    .next() else {
-        eprintln!("No wgpu GPU available; skipping wgpu byte-identity gate");
-        return;
-    };
-    let instance = wgpu_device
-        .create_proofs_encoder_instances()
-        .into_iter()
-        .next()
-        .expect("At least one queue per device; qed");
-    let mut wgpu_encoder = WgpuTestEncoder {
-        device: WgpuDevice::new(instance, erasure_coding.clone()),
-    };
-
     let mut cpu_sector = Vec::new();
     let mut cpu_generator = ChiaV2Table::generator();
     block_on(plot_sector(PlotSectorOptions {
@@ -378,25 +361,73 @@ fn wgpu_plotted_sector_matches_cpu() {
     }))
     .unwrap();
 
-    let mut wgpu_sector = Vec::new();
-    block_on(plot_sector(PlotSectorOptions {
-        public_key: &public_key,
-        sector_index,
-        piece_getter: &archived_history_segment,
-        farmer_protocol_info,
-        kzg: &kzg,
-        erasure_coding: &erasure_coding,
-        pieces_in_sector,
-        sector_output: &mut wgpu_sector,
-        downloading_semaphore: None,
-        encoding_semaphore: None,
-        records_encoder: &mut wgpu_encoder,
-        abort_early: &Default::default(),
-    }))
-    .unwrap();
+    let wgpu_devices = block_on(Device::enumerate(|_device_type| NonZeroU8::MIN));
+    assert!(!wgpu_devices.is_empty(), "No compatible GPU found");
 
-    assert_eq!(
-        cpu_sector, wgpu_sector,
-        "wgpu-plotted sector must be byte-identical to the abundance CPU ChiaV2Table plot"
+    let mut failed_devices = Vec::new();
+    for wgpu_device in wgpu_devices {
+        let name = format!("GPU {}: {}", wgpu_device.id(), wgpu_device.name());
+        println!(
+            "{name} ({:?}, {}, driver {} {})",
+            wgpu_device.device_type(),
+            wgpu_device.backend(),
+            wgpu_device.driver(),
+            wgpu_device.driver_info(),
+        );
+
+        // Other GPUs must still be tested if one of them panics
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            // One queue is enough for the test
+            let instance = wgpu_device
+                .create_proofs_encoder_instances()
+                .into_iter()
+                .next()
+                .expect("At least one queue per device; qed");
+            let mut wgpu_encoder = WgpuTestEncoder {
+                device: WgpuDevice::new(instance, erasure_coding.clone()),
+            };
+
+            let mut wgpu_sector = Vec::new();
+            block_on(plot_sector(PlotSectorOptions {
+                public_key: &public_key,
+                sector_index,
+                piece_getter: &archived_history_segment,
+                farmer_protocol_info,
+                kzg: &kzg,
+                erasure_coding: &erasure_coding,
+                pieces_in_sector,
+                sector_output: &mut wgpu_sector,
+                downloading_semaphore: None,
+                encoding_semaphore: None,
+                records_encoder: &mut wgpu_encoder,
+                abort_early: &Default::default(),
+            }))
+            .unwrap();
+
+            assert_eq!(cpu_sector.len(), wgpu_sector.len(), "Sector size differs");
+            iter::zip(&cpu_sector, &wgpu_sector)
+                .filter(|(cpu, wgpu)| cpu != wgpu)
+                .count()
+        }));
+
+        match result {
+            Ok(0) => println!("{name}: PASS, all {} bytes match the CPU", cpu_sector.len()),
+            Ok(different_bytes) => {
+                println!(
+                    "{name}: FAIL, {different_bytes} of {} bytes differ from the CPU",
+                    cpu_sector.len()
+                );
+                failed_devices.push(name);
+            }
+            Err(_panic) => {
+                println!("{name}: FAIL, panicked, see the error above");
+                failed_devices.push(name);
+            }
+        }
+    }
+
+    assert!(
+        failed_devices.is_empty(),
+        "GPU sectors must be byte-identical to the CPU ones, failed: {failed_devices:?}"
     );
 }

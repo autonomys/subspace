@@ -1405,10 +1405,19 @@ fn bind_group_and_pipeline_select_proof_targets(
         immediate_size: 0,
     });
 
+    let skip_zero_init = std::env::var("GPU_TEST_SKIP_ZERO_INIT").as_deref() == Ok("1");
+    println!(
+        "select_proof_targets memory zeroing: {}",
+        if skip_zero_init {
+            "OFF, the test may fail"
+        } else {
+            "on"
+        }
+    );
     let compute_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
         compilation_options: PipelineCompilationOptions {
             constants: &[],
-            zero_initialize_workgroup_memory: true,
+            zero_initialize_workgroup_memory: !skip_zero_init,
         },
         cache: None,
         label: Some("select_proof_targets"),
