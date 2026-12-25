@@ -67,7 +67,7 @@ unsafe fn perform_compare_swap<T, LessOrEqual>(
 /// # Safety
 /// `local_invocation_id` must be within `0..WORKGROUP_SIZE` range.
 #[inline(always)]
-pub(super) unsafe fn sort_shared_bucket<T, LessOrEqual>(
+unsafe fn sort_shared_bucket<T, LessOrEqual>(
     local_invocation_id: u32,
     shared_bucket: &mut [T; MAX_BUCKET_SIZE],
     // TODO: Should have been just `fn()`, but https://github.com/Rust-GPU/rust-gpu/issues/452

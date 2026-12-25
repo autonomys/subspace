@@ -2,18 +2,18 @@
 pub(super) mod cpu_tests;
 #[cfg(all(test, not(miri), not(target_arch = "spirv")))]
 mod gpu_tests;
+mod match_set;
 pub mod rmap;
 
 use crate::shader::constants::{
     MAX_BUCKET_SIZE, PARAM_B, PARAM_C, PARAM_M, REDUCED_BUCKET_SIZE, REDUCED_MATCHES_COUNT,
 };
+use crate::shader::find_matches_in_buckets::match_set::MatchSet;
 use crate::shader::find_matches_in_buckets::rmap::Rmap;
-use crate::shader::sort_buckets::sort_shared_bucket;
 use crate::shader::types::{Match, Position, PositionExt, PositionR, R};
 use core::mem::MaybeUninit;
-use spirv_std_nightly::arch::{atomic_i_add, workgroup_memory_barrier_with_group_sync};
+use spirv_std_nightly::arch::workgroup_memory_barrier_with_group_sync;
 use spirv_std_nightly::glam::UVec3;
-use spirv_std_nightly::memory::{Scope, Semantics};
 use spirv_std_nightly::spirv;
 
 // TODO: Same number as hardcoded in `#[spirv(compute(threads(..)))]` below, can be removed once
@@ -34,8 +34,8 @@ fn add_mod(a: u32, b: u32, modulus: u32) -> u32 {
 /// Left target of a single `m` of the left bucket with a given parity.
 ///
 /// Two `y`s match when `r` of the right entry is one of the [`PARAM_M`] targets of `r` of the left
-/// entry, and each invocation is responsible for exactly one of those `m`, so the part of the
-/// target that doesn't depend on `r` is computed once here rather than for every `r`.
+/// entry. The part of the target that doesn't depend on `r` is computed here, so an invocation that
+/// processes many `r` with the same `m` only does it once.
 #[derive(Debug, Copy, Clone)]
 struct LeftTarget {
     m: u32,
@@ -69,7 +69,7 @@ impl LeftTarget {
 #[derive(Debug, Copy, Clone)]
 pub struct FindMatchesShared {
     rmap: Rmap,
-    matches_counter: u32,
+    match_set: MatchSet,
 }
 
 /// Find position of the right entry of a match.
@@ -131,18 +131,16 @@ pub(super) fn find_right_position(
 //  https://github.com/Rust-GPU/rust-gpu/discussions/301
 /// Returns the number of matches found.
 ///
-/// The first [`REDUCED_MATCHES_COUNT`] matches in sorted order are the same as the CPU
-/// implementation would produce. Matches are collected in an arbitrary order and only those that
-/// fit into `matches` are kept, then sorted. In the rare case when there are more matches than fit,
-/// the [`REDUCED_MATCHES_COUNT`]th smallest key among the kept matches is an upper bound for that
-/// of all matches, so matching is repeated with matches above that key skipped, until everything
-/// fits. Keys are unique, so the bound decreases with every repetition and the loop always ends.
+/// Matches are the same and in the same order as the CPU implementation would produce: ordered by
+/// the offset of the left entry, then by `m`, with the rest of matches past
+/// [`REDUCED_MATCHES_COUNT`] dropped. They are found in an arbitrary order and only marked in
+/// [`MatchSet`] at first. Once all of them are known, the index of each match is the number of
+/// matches before it.
 ///
 /// # Safety
 /// Must be called from [`WORKGROUP_SIZE`] threads with `local_invocation_id` corresponding to the
-/// thread index. All buckets must contain valid positions.
-// TODO: Try to reduce the `matches` size further by processing `left_bucket` in chunks (like halves
-//  for example)
+/// thread index. All buckets must contain valid positions, followed by sentinel values until the
+/// end of the bucket. `shared` must be zero-initialized.
 #[inline(always)]
 pub(super) unsafe fn find_matches_in_buckets_impl(
     local_invocation_id: u32,
@@ -151,7 +149,7 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
     //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
     left_bucket: &[PositionR; MAX_BUCKET_SIZE],
     right_bucket: &[PositionR; MAX_BUCKET_SIZE],
-    matches: &mut [MaybeUninit<Match>; MAX_BUCKET_SIZE],
+    matches: &mut [MaybeUninit<Match>; REDUCED_MATCHES_COUNT],
     shared: &mut FindMatchesShared,
 ) -> u32 {
     const CHUNK_SIZE: usize = WORKGROUP_SIZE as usize / PARAM_M as usize;
@@ -163,10 +161,7 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
         assert!(REDUCED_BUCKET_SIZE.is_multiple_of(CHUNK_SIZE));
     }
 
-    let FindMatchesShared {
-        rmap,
-        matches_counter,
-    } = shared;
+    let FindMatchesShared { rmap, match_set } = shared;
 
     for index in
         (local_invocation_id as usize..REDUCED_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
@@ -192,105 +187,79 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
     // process the second chunk index and so on, with each chunk index corresponding to `PARAM_M`
     // `r_target` values
     let index_within_chunk = local_invocation_id as usize / PARAM_M as usize;
-    // Matches with a larger key are skipped, nothing is skipped until there is an overflow
-    let mut max_key = Match::SENTINEL.cmp_key();
-    // The counter is not reset when matching is repeated, instead its value before that is
-    // subtracted, which avoids synchronizing invocations around the reset
-    let mut matches_counter_base = 0_u32;
 
-    let matches_count = loop {
-        // TODO: More idiomatic version currently doesn't compile:
-        //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
-        for chunk_index in 0..REDUCED_BUCKET_SIZE / CHUNK_SIZE {
-            let bucket_offset = chunk_index * CHUNK_SIZE + index_within_chunk;
-            let PositionR { position, r } = left_bucket[bucket_offset];
-            let left_r = r.get();
+    // TODO: More idiomatic version currently doesn't compile:
+    //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
+    for chunk_index in 0..REDUCED_BUCKET_SIZE / CHUNK_SIZE {
+        let bucket_offset = chunk_index * CHUNK_SIZE + index_within_chunk;
+        let PositionR { position, r } = left_bucket[bucket_offset];
 
-            // TODO: Wouldn't it make more sense to check the size here instead of sentinel?
-            // Check if reached the end of the bucket
-            let (m, local_matches_count) = if position == Position::SENTINEL {
-                (Match::SENTINEL, 0)
+        // TODO: Wouldn't it make more sense to check the size here instead of sentinel?
+        // Sentinel values are padded to the end of the bucket
+        if position == Position::SENTINEL {
+            break;
+        }
+
+        let r_target = left_target.calculate(r.get());
+        // SAFETY: Right targets are guaranteed to be within `0..PARAM_BC` range
+        let num_matches = rmap.num_r_items(unsafe { R::new(r_target) });
+
+        if num_matches > 0 {
+            match_set.insert_data_parallel(bucket_offset, m, num_matches);
+        }
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    for bucket_offset in
+        (local_invocation_id as usize..REDUCED_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
+    {
+        let (mut low_ms, mut high_ms) = match_set.ms(bucket_offset);
+        if low_ms == 0 && high_ms == 0 {
+            continue;
+        }
+
+        let left_r = left_bucket[bucket_offset].r.get();
+        let mut match_index = match_set.num_matches_before(bucket_offset) as usize;
+
+        // Both words are processed in the same loop, such that invocations with bits in different
+        // words do not have to wait for each other
+        while low_ms != 0 || high_ms != 0 {
+            let m = if low_ms != 0 {
+                let m = low_ms.trailing_zeros();
+                // Clear the lowest set bit
+                low_ms &= low_ms - 1;
+                m
             } else {
-                let r_target = left_target.calculate(left_r);
-
-                // SAFETY: Right targets are guaranteed to be within `0..PARAM_BC` range
-                let local_matches_count = rmap.num_r_items(unsafe { R::new(r_target) });
-
-                let m = if local_matches_count == 0 {
-                    Match::SENTINEL
-                } else {
-                    // SAFETY: `bucket_offset` is guaranteed to be within `0..MAX_BUCKET_SIZE`
-                    // range, `m` is guaranteed to be within `0..PARAM_M` range, `r_target` is
-                    // guaranteed to be within `0..PARAM_BC` range
-                    unsafe { Match::new(bucket_offset as u32, m, r_target) }
-                };
-
-                (m, local_matches_count)
+                let m = u32::BITS + high_ms.trailing_zeros();
+                // Clear the lowest set bit
+                high_ms &= high_ms - 1;
+                m
             };
 
-            // The second match has the next key, so it can only be skipped together with the
-            // first one or on its own
-            let local_matches_count = if local_matches_count == 0 || m.cmp_key() > max_key {
-                0
-            } else if local_matches_count == 2 && m.with_second_position().cmp_key() > max_key {
-                1
-            } else {
-                local_matches_count
-            };
+            let r_target = LeftTarget::new(parity, m).calculate(left_r);
+            // SAFETY: `bucket_offset` is guaranteed to be within `0..MAX_BUCKET_SIZE` range,
+            // `r_target` is guaranteed to be within `0..PARAM_BC` range
+            let first_match = unsafe { Match::new(bucket_offset as u32, r_target) };
 
-            if local_matches_count >= 1 {
-                // SAFETY: TODO: Probably should not be unsafe to begin with:
-                //  https://github.com/Rust-GPU/rust-gpu/pull/394#issuecomment-3316594485
-                let local_matches_offset = (unsafe {
-                    atomic_i_add::<_, { Scope::Workgroup }, const { Semantics::NONE }>(
-                        matches_counter,
-                        local_matches_count,
-                    )
-                } - matches_counter_base) as usize;
+            if match_index < REDUCED_MATCHES_COUNT {
+                matches[match_index].write(first_match);
+            }
+            match_index += 1;
 
-                // Matches that don't fit are dropped, which is handled after sorting
-                if local_matches_offset < MAX_BUCKET_SIZE {
-                    matches[local_matches_offset].write(m);
+            // SAFETY: Right targets are guaranteed to be within `0..PARAM_BC` range
+            if rmap.num_r_items(unsafe { R::new(r_target) }) == 2 {
+                if match_index < REDUCED_MATCHES_COUNT {
+                    matches[match_index].write(first_match.with_second_position());
                 }
-                if local_matches_count == 2 && local_matches_offset + 1 < MAX_BUCKET_SIZE {
-                    matches[local_matches_offset + 1].write(m.with_second_position());
-                }
+                match_index += 1;
             }
         }
+    }
 
-        workgroup_memory_barrier_with_group_sync();
+    workgroup_memory_barrier_with_group_sync();
 
-        let matches_count = *matches_counter - matches_counter_base;
-
-        for index in ((matches_count + local_invocation_id) as usize..MAX_BUCKET_SIZE)
-            .step_by(WORKGROUP_SIZE as usize)
-        {
-            matches[index].write(Match::SENTINEL);
-        }
-
-        workgroup_memory_barrier_with_group_sync();
-
-        // SAFETY: `local_invocation_id` is guaranteed by function contract
-        unsafe {
-            sort_shared_bucket(local_invocation_id, matches, |a, b| {
-                // SAFETY: Initialized above
-                a.assume_init().cmp_key() <= b.assume_init().cmp_key()
-            });
-        }
-
-        if matches_count as usize <= MAX_BUCKET_SIZE {
-            break matches_count;
-        }
-
-        // SAFETY: All matches are initialized when there was an overflow
-        max_key = unsafe { matches[REDUCED_MATCHES_COUNT - 1].assume_init() }.cmp_key();
-        matches_counter_base += matches_count;
-
-        // Make sure all invocations have read the key before matches are written again
-        workgroup_memory_barrier_with_group_sync();
-    };
-
-    matches_count.min(REDUCED_MATCHES_COUNT as u32)
+    match_set.num_matches().min(REDUCED_MATCHES_COUNT as u32)
 }
 
 /// # Safety
@@ -301,8 +270,8 @@ pub unsafe fn find_matches_in_buckets(
     #[spirv(workgroup_id)] workgroup_id: UVec3,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] buckets: &[[PositionR;
           MAX_BUCKET_SIZE]],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] matches: &mut [[MaybeUninit<Match>;
-              MAX_BUCKET_SIZE]],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)]
+    matches: &mut [[MaybeUninit<Match>; REDUCED_MATCHES_COUNT]],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] matches_counts: &mut [MaybeUninit<
         u32,
     >],

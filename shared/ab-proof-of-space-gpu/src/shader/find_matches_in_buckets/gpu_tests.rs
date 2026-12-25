@@ -1,5 +1,6 @@
 use crate::shader::constants::{
     MAX_BUCKET_SIZE, NUM_MATCH_BUCKETS, PARAM_BC, PARAM_M, REDUCED_BUCKET_SIZE,
+    REDUCED_MATCHES_COUNT,
 };
 use crate::shader::find_matches_in_buckets::LeftTarget;
 use crate::shader::find_matches_in_buckets::cpu_tests::find_matches_in_buckets_correct;
@@ -55,8 +56,8 @@ fn find_matches_in_buckets_gpu() {
 }
 
 /// Every left entry has the same `r` and every one of its targets is present twice in the right
-/// bucket, which results in far more matches than fit into the shared memory of the shader, but
-/// the result must still be the same as on CPU
+/// bucket, which results in the largest possible number of matches, far more than
+/// `REDUCED_MATCHES_COUNT`, but the result must still be the same as on CPU
 #[test]
 fn find_matches_in_buckets_overflow_gpu() {
     let left_r = 1234;
@@ -235,7 +236,7 @@ async fn find_matches_in_buckets_adapter(
 
     let matches_host = device.create_buffer(&BufferDescriptor {
         label: None,
-        size: (size_of::<[Match; MAX_BUCKET_SIZE]>() * num_bucket_pairs) as BufferAddress,
+        size: (size_of::<[Match; REDUCED_MATCHES_COUNT]>() * num_bucket_pairs) as BufferAddress,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -314,7 +315,7 @@ async fn find_matches_in_buckets_adapter(
             .get_mapped_range(..)
             .unwrap()
             .as_ptr()
-            .cast::<[Match; MAX_BUCKET_SIZE]>();
+            .cast::<[Match; REDUCED_MATCHES_COUNT]>();
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "The pointer is to correctly initialized and aligned memory"

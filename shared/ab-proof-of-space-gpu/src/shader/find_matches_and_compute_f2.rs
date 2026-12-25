@@ -46,7 +46,7 @@ unsafe fn compute_f2_into_buckets_inner(
     right_bucket: &[PositionR; MAX_BUCKET_SIZE],
     // TODO: `&[Match]` would have been nicer, but it currently doesn't compile:
     //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
-    matches: &[MaybeUninit<Match>; MAX_BUCKET_SIZE],
+    matches: &[MaybeUninit<Match>; REDUCED_MATCHES_COUNT],
     bucket_sizes: &mut [u32; NUM_BUCKETS],
     buckets: &mut [[MaybeUninit<PositionR>; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     positions: &mut [MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT],
@@ -110,7 +110,7 @@ unsafe fn compute_f2_into_buckets(
     matches_count: usize,
     // TODO: `&[Match]` would have been nicer, but it currently doesn't compile:
     //  https://github.com/Rust-GPU/rust-gpu/issues/241#issuecomment-3005693043
-    matches: &[MaybeUninit<Match>; MAX_BUCKET_SIZE],
+    matches: &[MaybeUninit<Match>; REDUCED_MATCHES_COUNT],
     bucket_sizes: &mut [u32; NUM_BUCKETS],
     buckets: &mut [[MaybeUninit<PositionR>; MAX_BUCKET_SIZE]; NUM_BUCKETS],
     positions: &mut [MaybeUninit<[Position; 2]>; REDUCED_MATCHES_COUNT],
@@ -120,7 +120,7 @@ unsafe fn compute_f2_into_buckets(
     let metadatas_offset = left_bucket_index * REDUCED_MATCHES_COUNT as u32;
 
     const {
-        assert!(MAX_BUCKET_SIZE == WORKGROUP_SIZE as usize * 2);
+        assert!(REDUCED_MATCHES_COUNT <= WORKGROUP_SIZE as usize * 2);
     }
     // TODO: This should have been a loop, but register usage is too high, see:
     //  https://github.com/Rust-GPU/rust-gpu/issues/462
@@ -182,7 +182,7 @@ pub unsafe fn find_matches_and_compute_f2(
              NUM_MATCH_BUCKETS],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] metadatas: &mut [[MaybeUninit<Metadata>; REDUCED_MATCHES_COUNT];
              NUM_MATCH_BUCKETS],
-    #[spirv(workgroup)] matches: &mut [MaybeUninit<Match>; MAX_BUCKET_SIZE],
+    #[spirv(workgroup)] matches: &mut [MaybeUninit<Match>; REDUCED_MATCHES_COUNT],
     #[spirv(workgroup)] shared: &mut FindMatchesShared,
 ) {
     let local_invocation_id = local_invocation_id.x;

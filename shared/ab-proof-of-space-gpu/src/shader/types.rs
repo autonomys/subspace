@@ -1,4 +1,4 @@
-use crate::shader::constants::{MAX_BUCKET_SIZE, NUM_BUCKETS, PARAM_BC, PARAM_EXT, PARAM_M};
+use crate::shader::constants::{MAX_BUCKET_SIZE, NUM_BUCKETS, PARAM_BC, PARAM_EXT};
 use crate::shader::u32n::U32N;
 use core::fmt;
 use core::iter::Step;
@@ -211,32 +211,19 @@ impl fmt::Debug for Match {
 }
 
 impl Match {
-    /// Match that can't exist
-    pub(super) const SENTINEL: Self = Self(u32::MAX);
-
-    /// NOTE: `m` is only present here to ensure correct sorting order, it is not used for anything
-    /// else.
-    ///
     /// # Safety
-    /// `bucket_offset` value must be within `0..MAX_BUCKET_SIZE` range, `m` must be within
-    /// `0..PARAM_M` range and `r_target` must be within `0..PARAM_BC` range
+    /// `bucket_offset` value must be within `0..MAX_BUCKET_SIZE` range and `r_target` must be
+    /// within `0..PARAM_BC` range
     #[inline(always)]
-    pub(super) unsafe fn new(bucket_offset: u32, m: u32, r_target: u32) -> Self {
+    pub(super) unsafe fn new(bucket_offset: u32, r_target: u32) -> Self {
         #[expect(clippy::int_plus_one, reason = "Better explains the underlying logic")]
         const {
-            assert!(
-                (MAX_BUCKET_SIZE - 1).bit_width() + (PARAM_M - 1).bit_width() + R::BITS + 1
-                    <= u32::BITS
-            );
+            assert!((MAX_BUCKET_SIZE - 1).bit_width() + R::BITS + 1 <= u32::BITS);
         }
 
         // TODO: `const {}` is a workaround for https://github.com/Rust-GPU/rust-gpu/issues/322 and
         //  shouldn't be necessary otherwise
-        Self(
-            (bucket_offset << const { (PARAM_M - 1).bit_width() + R::BITS + 1 })
-                | (m << const { R::BITS + 1 })
-                | (r_target << 1),
-        )
+        Self((bucket_offset << const { R::BITS + 1 }) | (r_target << 1))
     }
 
     /// Initially, `Match` assumes the first position is used. This allows changing it to the
@@ -253,15 +240,9 @@ impl Match {
         // TODO: `const {}` is a workaround for https://github.com/Rust-GPU/rust-gpu/issues/322 and
         //  shouldn't be necessary otherwise
         (
-            self.0 >> const { (PARAM_M - 1).bit_width() + R::BITS + 1 },
+            self.0 >> const { R::BITS + 1 },
             (self.0 >> 1) & const { u32::MAX >> (u32::BITS - R::BITS) },
             self.0 & 1,
         )
-    }
-
-    /// Extracts a key that can be used for sorting matches
-    #[inline(always)]
-    pub(super) fn cmp_key(self) -> u32 {
-        self.0
     }
 }
