@@ -2,6 +2,8 @@
 mod gpu_tests;
 
 use crate::shader::constants::{MAX_BUCKET_SIZE, NUM_BUCKETS};
+#[cfg(target_arch = "spirv")]
+use crate::shader::polyfills::ArrayIndexingPolyfill;
 use crate::shader::types::PositionR;
 use spirv_std_nightly::arch::workgroup_memory_barrier_with_group_sync;
 use spirv_std_nightly::glam::UVec3;
@@ -16,8 +18,11 @@ const {
     assert!(MAX_BUCKET_SIZE == WORKGROUP_SIZE as usize * 2);
 }
 
+/// # Safety
+/// `local_invocation_id` must be within `0..WORKGROUP_SIZE` range, `bit_position` must be within
+/// `0..MAX_BUCKET_SIZE.ilog2()` range.
 #[inline(always)]
-fn perform_compare_swap<T, LessOrEqual>(
+unsafe fn perform_compare_swap<T, LessOrEqual>(
     local_invocation_id: u32,
     bit_position: u32,
     block_size: usize,
@@ -41,18 +46,28 @@ fn perform_compare_swap<T, LessOrEqual>(
     // This alternates direction in bitonic merges to create sorted sequences.
     let ascending = (a_offset & block_size) == 0;
 
-    let a = shared_bucket[a_offset];
-    let b = shared_bucket[b_offset];
+    // Both offsets are `pair_id` with an extra bit inserted at `bit_position`. The number of
+    // possible values of `pair_id` is half of `MAX_BUCKET_SIZE`, hence offsets are always within
+    // `0..MAX_BUCKET_SIZE` range.
+
+    // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+    let a = *unsafe { shared_bucket.get_unchecked(a_offset) };
+    // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+    let b = *unsafe { shared_bucket.get_unchecked(b_offset) };
 
     // Only update when necessary
     if less_or_equal(&a, &b) != ascending {
-        shared_bucket[a_offset] = b;
-        shared_bucket[b_offset] = a;
+        // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+        *unsafe { shared_bucket.get_unchecked_mut(a_offset) } = b;
+        // SAFETY: Offset is within `0..MAX_BUCKET_SIZE` range, see above
+        *unsafe { shared_bucket.get_unchecked_mut(b_offset) } = a;
     }
 }
 
+/// # Safety
+/// `local_invocation_id` must be within `0..WORKGROUP_SIZE` range.
 #[inline(always)]
-pub(super) fn sort_shared_bucket<T, LessOrEqual>(
+pub(super) unsafe fn sort_shared_bucket<T, LessOrEqual>(
     local_invocation_id: u32,
     shared_bucket: &mut [T; MAX_BUCKET_SIZE],
     // TODO: Should have been just `fn()`, but https://github.com/Rust-GPU/rust-gpu/issues/452
@@ -66,13 +81,17 @@ pub(super) fn sort_shared_bucket<T, LessOrEqual>(
         let block_size = 1 << merger_stage;
         // For each stage, process bit positions in reverse for bitonic comparisons
         for bit_position in (0..merger_stage).rev() {
-            perform_compare_swap(
-                local_invocation_id,
-                bit_position,
-                block_size,
-                shared_bucket,
-                &less_or_equal,
-            );
+            // SAFETY: `local_invocation_id` is guaranteed by function contract, `bit_position` is
+            // below `merger_stage`, which is at most `MAX_BUCKET_SIZE.ilog2()`
+            unsafe {
+                perform_compare_swap(
+                    local_invocation_id,
+                    bit_position,
+                    block_size,
+                    shared_bucket,
+                    &less_or_equal,
+                );
+            }
 
             workgroup_memory_barrier_with_group_sync();
         }
@@ -89,11 +108,14 @@ fn load_into_shared_bucket(
     for bucket_offset in
         (local_invocation_id as usize..MAX_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
     {
-        shared_bucket[bucket_offset] = if bucket_offset < bucket_size as usize {
-            bucket[bucket_offset]
+        let position_r = if bucket_offset < bucket_size as usize {
+            // SAFETY: `bucket_offset` is within `0..MAX_BUCKET_SIZE` range
+            *unsafe { bucket.get_unchecked(bucket_offset) }
         } else {
             PositionR::SENTINEL
         };
+        // SAFETY: `bucket_offset` is within `0..MAX_BUCKET_SIZE` range
+        *unsafe { shared_bucket.get_unchecked_mut(bucket_offset) } = position_r;
     }
 }
 
@@ -106,13 +128,17 @@ fn store_from_shared_bucket(
     for bucket_offset in
         (local_invocation_id as usize..MAX_BUCKET_SIZE).step_by(WORKGROUP_SIZE as usize)
     {
-        bucket[bucket_offset] = shared_bucket[bucket_offset];
+        // SAFETY: `bucket_offset` is within `0..MAX_BUCKET_SIZE` range
+        *unsafe { bucket.get_unchecked_mut(bucket_offset) } =
+            *unsafe { shared_bucket.get_unchecked(bucket_offset) };
     }
 }
 
-// TODO: Make unsafe and avoid bounds check
 /// Sort a bucket using bitonic sort
-fn sort_bucket_impl(
+///
+/// # Safety
+/// `local_invocation_id` must be within `0..WORKGROUP_SIZE` range.
+unsafe fn sort_bucket_impl(
     local_invocation_id: u32,
     bucket_size: u32,
     bucket: &mut [PositionR; MAX_BUCKET_SIZE],
@@ -122,19 +148,25 @@ fn sort_bucket_impl(
 
     workgroup_memory_barrier_with_group_sync();
 
-    sort_shared_bucket(
-        local_invocation_id,
-        shared_bucket,
-        #[inline(always)]
-        |a, b| a.position <= b.position,
-    );
+    // SAFETY: Guaranteed by function contract
+    unsafe {
+        sort_shared_bucket(
+            local_invocation_id,
+            shared_bucket,
+            #[inline(always)]
+            |a, b| a.position <= b.position,
+        );
+    }
 
     store_from_shared_bucket(local_invocation_id, bucket, shared_bucket);
 }
 
 /// NOTE: bucket sizes are zeroed after use
+///
+/// # Safety
+/// Must be called from [`WORKGROUP_SIZE`] threads.
 #[spirv(compute(threads(256), entry_point_name = "sort_buckets"))]
-pub fn sort_buckets(
+pub unsafe fn sort_buckets(
     #[spirv(workgroup_id)] workgroup_id: UVec3,
     #[spirv(local_invocation_id)] local_invocation_id: UVec3,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] bucket_sizes: &mut [u32; NUM_BUCKETS],
@@ -151,7 +183,10 @@ pub fn sort_buckets(
     let bucket_size = bucket_sizes[workgroup_id as usize];
     let bucket = &mut buckets[workgroup_id as usize];
 
-    sort_bucket_impl(local_invocation_id, bucket_size, bucket, shared_bucket);
+    // SAFETY: Guaranteed by function contract
+    unsafe {
+        sort_bucket_impl(local_invocation_id, bucket_size, bucket, shared_bucket);
+    }
 
     if local_invocation_id == 0 {
         bucket_sizes[workgroup_id as usize] = 0;

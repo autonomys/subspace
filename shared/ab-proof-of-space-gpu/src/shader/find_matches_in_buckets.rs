@@ -215,10 +215,13 @@ pub(super) unsafe fn find_matches_in_buckets_impl(
 
         workgroup_memory_barrier_with_group_sync();
 
-        sort_shared_bucket(local_invocation_id, matches, |a, b| {
-            // SAFETY: Initialized above
-            unsafe { a.assume_init() }.cmp_key() <= unsafe { b.assume_init() }.cmp_key()
-        });
+        // SAFETY: `local_invocation_id` is guaranteed by function contract
+        unsafe {
+            sort_shared_bucket(local_invocation_id, matches, |a, b| {
+                // SAFETY: Initialized above
+                a.assume_init().cmp_key() <= b.assume_init().cmp_key()
+            });
+        }
 
         if matches_count as usize <= MAX_BUCKET_SIZE {
             break matches_count;
