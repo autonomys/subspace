@@ -180,25 +180,20 @@ pub unsafe fn compute_f1(
         let y = compute_f1_impl(X::from(x), &chacha8_keystream);
 
         let (bucket_index, r) = y.into_bucket_index_and_r();
-        // SAFETY: Bucket is obtained using division by `PARAM_BC` and fits by definition
-        let bucket_size = unsafe { bucket_sizes.get_unchecked_mut(bucket_index as usize) };
+        let bucket_size = &mut bucket_sizes[bucket_index as usize];
         // SAFETY: TODO: Probably should not be unsafe to begin with:
         //  https://github.com/Rust-GPU/rust-gpu/pull/394#issuecomment-3316594485
         let bucket_offset = unsafe {
             atomic_i_increment::<_, { Scope::QueueFamily }, const { Semantics::NONE }>(bucket_size)
         };
 
-        // SAFETY: Bucket is obtained using division by `PARAM_BC` and fits by definition. Bucket
-        // size upper bound is known statically to be [`MAX_BUCKET_SIZE`], so `bucket_offset` is
-        // also always within bounds.
-        unsafe {
-            buckets
-                .get_unchecked_mut(bucket_index as usize)
-                .get_unchecked_mut(bucket_offset as usize)
-        }
-        .write(PositionR {
-            position: Position::from_u32(x),
-            r,
-        });
+        // SAFETY: Bucket size upper bound is known statically to be [`MAX_BUCKET_SIZE`], so
+        // `bucket_offset` is always within bounds
+        unsafe { buckets[bucket_index as usize].get_unchecked_mut(bucket_offset as usize) }.write(
+            PositionR {
+                position: Position::from_u32(x),
+                r,
+            },
+        );
     }
 }

@@ -121,7 +121,7 @@ unsafe fn compute_f7_into_buckets_inner(
 ) {
     // SAFETY: Guaranteed by function contract
     let (bucket_offset, r_target, positions_offset) =
-        unsafe { matches.get_unchecked(index as usize).assume_init() }.split();
+        unsafe { matches[index as usize].assume_init() }.split();
 
     // SAFETY: Guaranteed by function contract
     let left_position_r = *unsafe { left_bucket.get_unchecked(bucket_offset as usize) };
@@ -183,18 +183,14 @@ unsafe fn compute_f7_into_buckets_inner(
     // TODO: Maybe store `absolute_position` separately from more densely populated positions,
     //  then per-s-bucket `atomic_u_min()` can be done to store the minimum pointer. This all
     //  will use less memory overall
-    // SAFETY: `s_bucket` is checked above to be correct. Bucket size upper bound is known
-    // statically to be [`NUM_ELEMENTS_PER_S_BUCKET`], so `bucket_offset` is also always within
-    // bounds.
-    unsafe {
-        table_6_proof_targets
-            .get_unchecked_mut(s_bucket)
-            .get_unchecked_mut(bucket_offset as usize)
-    }
-    .write(ProofTargets {
-        absolute_position: absolute_position_base + index,
-        positions: [left_position, right_position],
-    });
+    // SAFETY: Bucket size upper bound is known statically to be [`NUM_ELEMENTS_PER_S_BUCKET`], so
+    // `bucket_offset` is always within bounds
+    unsafe { table_6_proof_targets[s_bucket].get_unchecked_mut(bucket_offset as usize) }.write(
+        ProofTargets {
+            absolute_position: absolute_position_base + index,
+            positions: [left_position, right_position],
+        },
+    );
 }
 
 /// # Safety

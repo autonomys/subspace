@@ -70,7 +70,7 @@ unsafe fn compute_f2_into_buckets_inner(
 ) {
     // SAFETY: Guaranteed by function contract
     let (bucket_offset, r_target, positions_offset) =
-        unsafe { matches.get_unchecked(index as usize).assume_init() }.split();
+        unsafe { matches[index as usize].assume_init() }.split();
 
     // SAFETY: Guaranteed by function contract
     let left_position_r = *unsafe { left_bucket.get_unchecked(bucket_offset as usize) };
@@ -108,26 +108,21 @@ unsafe fn compute_f2_into_buckets_inner(
     );
 
     let (bucket_index, r) = y.into_bucket_index_and_r();
-    // SAFETY: Bucket is obtained using division by `PARAM_BC` and fits by definition
-    let bucket_size = unsafe { bucket_sizes.get_unchecked_mut(bucket_index as usize) };
+    let bucket_size = &mut bucket_sizes[bucket_index as usize];
     // SAFETY: TODO: Probably should not be unsafe to begin with:
     //  https://github.com/Rust-GPU/rust-gpu/pull/394#issuecomment-3316594485
     let bucket_offset = unsafe {
         atomic_i_increment::<_, { Scope::QueueFamily }, const { Semantics::NONE }>(bucket_size)
     };
 
-    // SAFETY: Bucket is obtained using division by `PARAM_BC` and fits by definition. Bucket
-    // size upper bound is known statically to be [`MAX_BUCKET_SIZE`], so `bucket_offset`
-    // is also always within bounds.
-    unsafe {
-        buckets
-            .get_unchecked_mut(bucket_index as usize)
-            .get_unchecked_mut(bucket_offset as usize)
-    }
-    .write(PositionR {
-        position: Position::from_u32(metadatas_offset + index),
-        r,
-    });
+    // SAFETY: Bucket size upper bound is known statically to be [`MAX_BUCKET_SIZE`], so
+    // `bucket_offset` is always within bounds
+    unsafe { buckets[bucket_index as usize].get_unchecked_mut(bucket_offset as usize) }.write(
+        PositionR {
+            position: Position::from_u32(metadatas_offset + index),
+            r,
+        },
+    );
 
     positions[index as usize].write([left_position, right_position]);
 

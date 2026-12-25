@@ -62,6 +62,7 @@ impl Y {
         self.0 >> PARAM_EXT
     }
 
+    #[inline(always)]
     pub(super) fn into_bucket_index_and_r(self) -> (u32, R) {
         let bucket_index = self.0 / u32::from(PARAM_BC);
         let r = self.0 % u32::from(PARAM_BC);
