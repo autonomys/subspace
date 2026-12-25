@@ -2,14 +2,13 @@ use crate::shader::constants::{
     NUM_CHUNKS, NUM_MATCH_BUCKETS, NUM_S_BUCKETS, REDUCED_MATCHES_COUNT,
 };
 use crate::shader::find_matches_and_compute_f7::{NUM_ELEMENTS_PER_S_BUCKET, ProofTargets};
-use crate::shader::find_proofs::ProofsHost;
 use crate::shader::select_proof_targets::WORKGROUP_SIZE;
 use crate::shader::select_shader_features_limits;
 use crate::shader::types::Position;
 use chacha20::ChaCha8Rng;
 use futures::executor::block_on;
 use rand::prelude::*;
-use std::mem::{MaybeUninit, offset_of};
+use std::mem::MaybeUninit;
 use std::{array, slice};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
@@ -268,17 +267,11 @@ async fn select_proof_targets_adapter(
         usage: BufferUsages::STORAGE,
     });
 
-    let proofs_gpu = device.create_buffer(&BufferDescriptor {
+    let found_proofs_gpu = device.create_buffer_init(&BufferInitDescriptor {
         label: None,
-        size: size_of::<ProofsHost>() as BufferAddress,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        contents: found_proofs,
+        usage: BufferUsages::STORAGE,
     });
-    queue.write_buffer(
-        &proofs_gpu,
-        offset_of!(ProofsHost, found_proofs) as BufferAddress,
-        found_proofs,
-    );
 
     let proof_targets_host = device.create_buffer(&BufferDescriptor {
         label: None,
@@ -308,7 +301,7 @@ async fn select_proof_targets_adapter(
             },
             BindGroupEntry {
                 binding: 2,
-                resource: proofs_gpu.as_entire_binding(),
+                resource: found_proofs_gpu.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 3,

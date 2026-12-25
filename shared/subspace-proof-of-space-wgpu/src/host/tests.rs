@@ -1,8 +1,8 @@
 use crate::host::encode_record;
 use std::iter;
 use subspace_core_primitives::ScalarBytes;
+use subspace_core_primitives::hashes::Blake3Hash;
 use subspace_core_primitives::pieces::Record;
-use subspace_core_primitives::pos::PosProof;
 
 type Chunk = [u8; ScalarBytes::FULL_BYTES];
 
@@ -12,10 +12,8 @@ fn chunk(domain: u8, index: usize) -> Chunk {
     chunk
 }
 
-fn proof(s_bucket: usize) -> PosProof {
-    let mut proof = [3; PosProof::SIZE];
-    proof[..size_of::<u32>()].copy_from_slice(&(s_bucket as u32).to_le_bytes());
-    PosProof::from(proof)
+fn proof_hash(s_bucket: usize) -> Blake3Hash {
+    Blake3Hash::from(chunk(3, s_bucket))
 }
 
 /// Encode a record with proofs only in `s_buckets_with_proofs` and compare with a straightforward
@@ -35,10 +33,10 @@ fn check_encode_record(s_buckets_with_proofs: &[usize]) {
     for s_bucket in s_buckets_with_proofs {
         found_proofs[s_bucket / u8::BITS as usize] |= 1 << (s_bucket % u8::BITS as usize);
     }
-    // Contents of proofs that were not found is arbitrary and must not be used
-    let mut proofs = vec![PosProof::from([0xff; PosProof::SIZE]); Record::NUM_CHUNKS];
-    for (output, &s_bucket) in proofs.iter_mut().zip(s_buckets_with_proofs) {
-        *output = proof(s_bucket);
+    // Hashes of proofs that were not found are arbitrary and must not be used
+    let mut proof_hashes = vec![Blake3Hash::from([0xff; Blake3Hash::SIZE]); Record::NUM_CHUNKS];
+    for (output, &s_bucket) in proof_hashes.iter_mut().zip(s_buckets_with_proofs) {
+        *output = proof_hash(s_bucket);
     }
 
     let mut record = Record::new_boxed();
@@ -47,7 +45,7 @@ fn check_encode_record(s_buckets_with_proofs: &[usize]) {
         &mut record,
         &parity_chunks,
         &found_proofs,
-        proofs.as_slice().try_into().unwrap(),
+        proof_hashes.as_slice().try_into().unwrap(),
     );
 
     let used_s_buckets =
@@ -57,7 +55,7 @@ fn check_encode_record(s_buckets_with_proofs: &[usize]) {
         expected_chunks_used[s_bucket] = true;
     }
     let encoded_chunks = used_s_buckets.iter().map(|&s_bucket| {
-        let hash = proof(s_bucket).hash();
+        let hash = proof_hash(s_bucket);
         let mut chunk = s_bucket_chunks[s_bucket];
         for (byte, hash_byte) in chunk.iter_mut().zip(hash.iter()) {
             *byte ^= hash_byte;

@@ -5,7 +5,7 @@ mod gpu_tests;
 
 use crate::shader::MIN_SUBGROUP_SIZE;
 use crate::shader::constants::{
-    K, NUM_CHUNKS, NUM_MATCH_BUCKETS, NUM_S_BUCKETS, NUM_TABLES, REDUCED_MATCHES_COUNT,
+    K, NUM_CHUNKS, NUM_MATCH_BUCKETS, NUM_TABLES, REDUCED_MATCHES_COUNT,
 };
 use crate::shader::types::Position;
 use core::mem::MaybeUninit;
@@ -13,8 +13,6 @@ use spirv_std_nightly::arch::{atomic_or, subgroup_memory_barrier, subgroup_shuff
 use spirv_std_nightly::glam::UVec3;
 use spirv_std_nightly::memory::{Scope, Semantics};
 use spirv_std_nightly::spirv;
-#[cfg(not(target_arch = "spirv"))]
-use subspace_core_primitives::pos::PosProof;
 
 // TODO: Same number as hardcoded in `#[spirv(compute(threads(..)))]` below, can be removed once
 //  https://github.com/Rust-GPU/rust-gpu/discussions/287 is resolved
@@ -23,37 +21,6 @@ const PROOF_X_SOURCES: usize = 2usize.pow(NUM_TABLES as u32 - 1);
 const PROOF_BITS: usize = PROOF_X_SOURCES * K as usize;
 const PROOF_BYTES: usize = PROOF_BITS.div_ceil(u8::BITS as usize);
 pub const PROOF_U32_WORDS: usize = PROOF_BYTES.div_ceil(size_of::<u32>());
-pub const FOUND_PROOFS_U32_WORDS: usize = {
-    assert!(NUM_S_BUCKETS.is_multiple_of(u32::BITS as usize));
-
-    NUM_S_BUCKETS / u32::BITS as usize
-};
-
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct Proofs {
-    pub(super) found_proofs: [MaybeUninit<u32>; FOUND_PROOFS_U32_WORDS],
-    proofs: [MaybeUninit<u32>; PROOF_U32_WORDS * NUM_CHUNKS],
-}
-
-// This is equivalent to the above but used for interpretation by the host
-#[derive(Debug, Copy, Clone)]
-#[cfg(not(target_arch = "spirv"))]
-#[repr(C)]
-pub struct ProofsHost {
-    /// S-buckets at which proofs were found, there are usually more than `Record::NUM_CHUNKS` of
-    /// them
-    pub mut(self) found_proofs: [u8; NUM_S_BUCKETS / u8::BITS as usize],
-    /// Proofs for the first s-buckets that correspond to set bits of `found_proofs`, without gaps.
-    ///
-    /// If there are fewer set bits than proofs, then contents of the rest of proofs is arbitrary.
-    pub mut(self) proofs: [PosProof; NUM_CHUNKS],
-}
-
-#[cfg(not(target_arch = "spirv"))]
-const {
-    assert!(size_of::<Proofs>() == size_of::<ProofsHost>());
-}
 
 // TODO: Make unsafe and avoid bounds check
 #[expect(
@@ -297,7 +264,6 @@ fn find_proofs_impl<const SUBGROUP_SIZE: u32>(
 /// If there were fewer proofs found, then some elements of `proof_targets` are leftovers from
 /// previous use or zeroes, and corresponding proofs are not used. Positions are still valid in this
 /// case, so there is no need to process them differently.
-// TODO: It would be nice to add hashing after proof computation
 #[spirv(compute(threads(256), entry_point_name = "find_proofs"))]
 #[expect(
     clippy::too_many_arguments,
@@ -321,7 +287,9 @@ pub fn find_proofs(
     table_6_positions: &[[Position; 2]; REDUCED_MATCHES_COUNT * NUM_MATCH_BUCKETS],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] proof_targets: &[[Position; 2];
          NUM_CHUNKS],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] proofs: &mut Proofs,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] proofs: &mut [MaybeUninit<u32>;
+             PROOF_U32_WORDS
+                 * NUM_CHUNKS],
 ) {
     let workgroup_id = workgroup_id.x;
 
@@ -343,7 +311,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // Hypothetically possible
@@ -357,7 +325,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // LLVMpipe (Mesa 24, SSE)
@@ -371,7 +339,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // LLVMpipe (Mesa 25, AVX/AVX2)
@@ -385,7 +353,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // Raspberry PI 5
@@ -399,7 +367,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // Intel/Nvidia
@@ -413,7 +381,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // AMD
@@ -427,7 +395,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         // Hypothetically possible
@@ -441,7 +409,7 @@ pub fn find_proofs(
                 table_5_positions,
                 table_6_positions,
                 proof_targets,
-                &mut proofs.proofs,
+                proofs,
             );
         }
         _ => {

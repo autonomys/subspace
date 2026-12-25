@@ -14,9 +14,8 @@ dependencies = [
 
 [[package]]
 name = "ab-blake3"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e3e609bac0d0ce794835f72f7bea3725ed2e65f231881cff6ba7529ab139389"
+version = "0.2.2"
+source = "git+https://github.com/nazar-pc/abundance?rev=ac8b5ca977768a4a0ea475a2362172b833a222b3#ac8b5ca977768a4a0ea475a2362172b833a222b3"
 dependencies = [
  "blake3",
 ]

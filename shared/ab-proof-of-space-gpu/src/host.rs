@@ -3,18 +3,22 @@ use crate::shader::constants::{
     REDUCED_MATCHES_COUNT, TABLE_1_SIZE,
 };
 use crate::shader::find_matches_and_compute_f7::{NUM_ELEMENTS_PER_S_BUCKET, ProofTargets};
-use crate::shader::find_proofs::ProofsHost;
+use crate::shader::find_proofs::PROOF_U32_WORDS;
+use crate::shader::mark_found_proofs::FOUND_PROOFS_U32_WORDS;
 use crate::shader::types::{Metadata, Position, PositionR};
 use crate::shader::{
-    compute_f1, find_proofs, mark_found_proofs, select_proof_targets, select_shader_features_limits,
+    compute_f1, find_proofs, hash_proofs, mark_found_proofs, select_proof_targets,
+    select_shader_features_limits,
 };
 use ab_chacha8::{ChaCha8Block, ChaCha8State, block_to_bytes};
 use futures::stream::FuturesOrdered;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
+use std::mem::offset_of;
 use std::num::NonZeroU8;
 use std::{fmt, iter};
-use subspace_core_primitives::pos::PosSeed;
+use subspace_core_primitives::hashes::Blake3Hash;
+use subspace_core_primitives::pos::{PosProof, PosSeed};
 use triomphe::Arc;
 use wgpu::{
     AdapterInfo, Backend, BackendOptions, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry,
@@ -43,28 +47,47 @@ pub enum RecordEncodingError {
     DevicePoll(#[from] PollError),
 }
 
-/// Handle to GPU-produced proofs; keeps the underlying buffer mapped until dropped.
-pub struct ProofsHostWrapper<'a> {
-    proofs: &'a ProofsHost,
-    proofs_host: &'a Buffer,
+/// Results of proof creation that are necessary to encode a record
+#[derive(Debug)]
+#[repr(C)]
+pub struct ProofHashes {
+    /// S-buckets at which proofs were found, there are usually more than `Record::NUM_CHUNKS` of
+    /// them
+    pub found_proofs: [u8; NUM_S_BUCKETS / u8::BITS as usize],
+    /// Hashes of proofs for the first s-buckets that correspond to set bits of `found_proofs`,
+    /// without gaps.
+    ///
+    /// If there are fewer set bits than hashes, then contents of the rest of hashes is arbitrary.
+    pub hashes: [Blake3Hash; NUM_CHUNKS],
 }
 
-impl ProofsHostWrapper<'_> {
-    /// Proofs produced for a single seed.
-    pub fn proofs(&self) -> &ProofsHost {
-        self.proofs
+const {
+    assert!(NUM_S_BUCKETS / u8::BITS as usize == size_of::<[u32; FOUND_PROOFS_U32_WORDS]>());
+    assert!(PosProof::SIZE == size_of::<[u32; PROOF_U32_WORDS]>());
+}
+
+/// Handle to GPU-produced proof hashes; keeps the underlying buffer mapped until dropped.
+pub struct ProofHashesWrapper<'a> {
+    proof_hashes: &'a ProofHashes,
+    proof_hashes_host: &'a Buffer,
+}
+
+impl ProofHashesWrapper<'_> {
+    /// Proof hashes produced for a single seed.
+    pub fn proof_hashes(&self) -> &ProofHashes {
+        self.proof_hashes
     }
 }
 
-impl fmt::Debug for ProofsHostWrapper<'_> {
+impl fmt::Debug for ProofHashesWrapper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProofsHostWrapper").finish_non_exhaustive()
+        f.debug_struct("ProofHashesWrapper").finish_non_exhaustive()
     }
 }
 
-impl Drop for ProofsHostWrapper<'_> {
+impl Drop for ProofHashesWrapper<'_> {
     fn drop(&mut self) {
-        self.proofs_host.unmap();
+        self.proof_hashes_host.unmap();
     }
 }
 
@@ -246,8 +269,9 @@ pub struct GpuRecordsEncoderInstance {
     tainted: bool,
     initial_state_host: Buffer,
     initial_state_gpu: Buffer,
-    proofs_host: Buffer,
-    proofs_gpu: Buffer,
+    found_proofs_gpu: Buffer,
+    proof_hashes_gpu: Buffer,
+    proof_hashes_host: Buffer,
     bind_group_compute_f1: BindGroup,
     compute_pipeline_compute_f1: ComputePipeline,
     bind_group_sort_buckets: BindGroup,
@@ -270,6 +294,8 @@ pub struct GpuRecordsEncoderInstance {
     compute_pipeline_select_proof_targets: ComputePipeline,
     bind_group_find_proofs: BindGroup,
     compute_pipeline_find_proofs: ComputePipeline,
+    bind_group_hash_proofs: BindGroup,
+    compute_pipeline_hash_proofs: ComputePipeline,
 }
 
 impl fmt::Debug for GpuRecordsEncoderInstance {
@@ -310,19 +336,28 @@ impl GpuRecordsEncoderInstance {
         // Reuse the same buffer as `bucket_sizes_gpu`, they are not overlapping in use
         let table_6_proof_targets_sizes_gpu = bucket_sizes_gpu.clone();
 
+        let buckets_gpu_buffer_size =
+            size_of::<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>() as BufferAddress;
+        let proofs_gpu_buffer_size =
+            size_of::<[[u32; PROOF_U32_WORDS]; NUM_CHUNKS]>() as BufferAddress;
         let buckets_gpu = device.create_buffer(&BufferDescriptor {
             label: Some("buckets_gpu"),
-            size: size_of::<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>() as BufferAddress,
+            size: buckets_gpu_buffer_size.max(proofs_gpu_buffer_size),
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        // Reuse the same buffer as `buckets_gpu`, they are not overlapping in use
+        let proofs_gpu = buckets_gpu.clone();
 
+        let proof_hashes_gpu_buffer_size = size_of::<[Blake3Hash; NUM_CHUNKS]>() as BufferAddress;
         let sorted_buckets_gpu = device.create_buffer(&BufferDescriptor {
             label: Some("sorted_buckets_gpu"),
-            size: buckets_gpu.size(),
-            usage: BufferUsages::STORAGE,
+            size: buckets_gpu_buffer_size.max(proof_hashes_gpu_buffer_size),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        // Reuse the same buffer as `sorted_buckets_gpu`, they are not overlapping in use
+        let proof_hashes_gpu = sorted_buckets_gpu.clone();
 
         let positions_f2_gpu = device.create_buffer(&BufferDescriptor {
             label: Some("positions_f2_gpu"),
@@ -381,17 +416,17 @@ impl GpuRecordsEncoderInstance {
             mapped_at_creation: false,
         });
 
-        let proofs_host = device.create_buffer(&BufferDescriptor {
-            label: Some("proofs_host"),
-            size: size_of::<ProofsHost>() as BufferAddress,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        let found_proofs_gpu = device.create_buffer(&BufferDescriptor {
+            label: Some("found_proofs_gpu"),
+            size: size_of::<[u32; FOUND_PROOFS_U32_WORDS]>() as BufferAddress,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
 
-        let proofs_gpu = device.create_buffer(&BufferDescriptor {
-            label: Some("proofs_gpu"),
-            size: proofs_host.size(),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        let proof_hashes_host = device.create_buffer(&BufferDescriptor {
+            label: Some("proof_hashes_host"),
+            size: size_of::<ProofHashes>() as BufferAddress,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -481,6 +516,8 @@ impl GpuRecordsEncoderInstance {
                 &table_6_proof_targets_gpu,
             );
 
+        // Can't reuse other buffers, elements that are not overwritten must still have valid
+        // positions
         let proof_targets_gpu = device.create_buffer(&BufferDescriptor {
             label: Some("proof_targets_gpu"),
             size: size_of::<[[Position; 2]; NUM_CHUNKS]>() as BufferAddress,
@@ -493,7 +530,7 @@ impl GpuRecordsEncoderInstance {
                 &device,
                 &module,
                 &table_6_proof_targets_sizes_gpu,
-                &proofs_gpu,
+                &found_proofs_gpu,
             );
 
         let (bind_group_select_proof_targets, compute_pipeline_select_proof_targets) =
@@ -502,7 +539,7 @@ impl GpuRecordsEncoderInstance {
                 &module,
                 &table_6_proof_targets_sizes_gpu,
                 &table_6_proof_targets_gpu,
-                &proofs_gpu,
+                &found_proofs_gpu,
                 &proof_targets_gpu,
             );
 
@@ -519,6 +556,9 @@ impl GpuRecordsEncoderInstance {
                 &proofs_gpu,
             );
 
+        let (bind_group_hash_proofs, compute_pipeline_hash_proofs) =
+            bind_group_and_pipeline_hash_proofs(&device, &module, &proofs_gpu, &proof_hashes_gpu);
+
         Self {
             device,
             queue,
@@ -526,8 +566,9 @@ impl GpuRecordsEncoderInstance {
             tainted: false,
             initial_state_host,
             initial_state_gpu,
-            proofs_host,
-            proofs_gpu,
+            found_proofs_gpu,
+            proof_hashes_gpu,
+            proof_hashes_host,
             bind_group_compute_f1,
             compute_pipeline_compute_f1,
             bind_group_sort_buckets,
@@ -550,13 +591,15 @@ impl GpuRecordsEncoderInstance {
             compute_pipeline_select_proof_targets,
             bind_group_find_proofs,
             compute_pipeline_find_proofs,
+            bind_group_hash_proofs,
+            compute_pipeline_hash_proofs,
         }
     }
 
     pub fn create_proofs(
         &mut self,
         seed: &PosSeed,
-    ) -> Result<ProofsHostWrapper<'_>, RecordEncodingError> {
+    ) -> Result<ProofHashesWrapper<'_>, RecordEncodingError> {
         if self.tainted {
             return Err(RecordEncodingError::DeviceBroken);
         }
@@ -668,14 +711,25 @@ impl GpuRecordsEncoderInstance {
             cpass.set_bind_group(0, &self.bind_group_find_proofs, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_proofs);
             cpass.dispatch_workgroups(NUM_CHUNKS as u32 / find_proofs::WORKGROUP_SIZE, 1, 1);
+
+            cpass.set_bind_group(0, &self.bind_group_hash_proofs, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_hash_proofs);
+            cpass.dispatch_workgroups(NUM_CHUNKS as u32 / hash_proofs::WORKGROUP_SIZE, 1, 1);
         }
 
         encoder.copy_buffer_to_buffer(
-            &self.proofs_gpu,
+            &self.found_proofs_gpu,
             0,
-            &self.proofs_host,
+            &self.proof_hashes_host,
+            offset_of!(ProofHashes, found_proofs) as BufferAddress,
+            self.found_proofs_gpu.size(),
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.proof_hashes_gpu,
             0,
-            self.proofs_host.size(),
+            &self.proof_hashes_host,
+            offset_of!(ProofHashes, hashes) as BufferAddress,
+            size_of::<[Blake3Hash; NUM_CHUNKS]>() as BufferAddress,
         );
 
         // Map initial state for writes for the next iteration
@@ -688,7 +742,7 @@ impl GpuRecordsEncoderInstance {
                 }
             }
         });
-        encoder.map_buffer_on_submit(&self.proofs_host, MapMode::Read, .., {
+        encoder.map_buffer_on_submit(&self.proof_hashes_host, MapMode::Read, .., {
             let mapping_error = Arc::clone(&self.mapping_error);
 
             move |r| {
@@ -709,21 +763,21 @@ impl GpuRecordsEncoderInstance {
             return Err(RecordEncodingError::BufferMapping(error));
         }
 
-        let proofs = {
-            let proofs_host_ptr = self
-                .proofs_host
+        let proof_hashes = {
+            let proof_hashes_host_ptr = self
+                .proof_hashes_host
                 .get_mapped_range(..)?
                 .as_ptr()
-                .cast::<ProofsHost>();
+                .cast::<ProofHashes>();
             // SAFETY: Initialized on the GPU
-            unsafe { &*proofs_host_ptr }
+            unsafe { &*proof_hashes_host_ptr }
         };
 
         self.tainted = false;
 
-        Ok(ProofsHostWrapper {
-            proofs,
-            proofs_host: &self.proofs_host,
+        Ok(ProofHashesWrapper {
+            proof_hashes,
+            proof_hashes_host: &self.proof_hashes_host,
         })
     }
 }
@@ -1227,7 +1281,7 @@ fn bind_group_and_pipeline_mark_found_proofs(
     device: &wgpu::Device,
     module: &ShaderModule,
     bucket_sizes_gpu: &Buffer,
-    proofs_gpu: &Buffer,
+    found_proofs_gpu: &Buffer,
 ) -> (BindGroup, ComputePipeline) {
     let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("mark_found_proofs"),
@@ -1283,7 +1337,7 @@ fn bind_group_and_pipeline_mark_found_proofs(
             },
             BindGroupEntry {
                 binding: 1,
-                resource: proofs_gpu.as_entire_binding(),
+                resource: found_proofs_gpu.as_entire_binding(),
             },
         ],
     });
@@ -1296,7 +1350,7 @@ fn bind_group_and_pipeline_select_proof_targets(
     module: &ShaderModule,
     bucket_sizes_gpu: &Buffer,
     buckets_gpu: &Buffer,
-    proofs_gpu: &Buffer,
+    found_proofs_gpu: &Buffer,
     proof_targets_gpu: &Buffer,
 ) -> (BindGroup, ComputePipeline) {
     let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -1377,7 +1431,7 @@ fn bind_group_and_pipeline_select_proof_targets(
             },
             BindGroupEntry {
                 binding: 2,
-                resource: proofs_gpu.as_entire_binding(),
+                resource: found_proofs_gpu.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 3,
@@ -1529,6 +1583,74 @@ fn bind_group_and_pipeline_find_proofs(
             BindGroupEntry {
                 binding: 6,
                 resource: proofs_gpu.as_entire_binding(),
+            },
+        ],
+    });
+
+    (bind_group, compute_pipeline)
+}
+
+fn bind_group_and_pipeline_hash_proofs(
+    device: &wgpu::Device,
+    module: &ShaderModule,
+    proofs_gpu: &Buffer,
+    proof_hashes_gpu: &Buffer,
+) -> (BindGroup, ComputePipeline) {
+    let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("hash_proofs"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("hash_proofs"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let compute_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        compilation_options: PipelineCompilationOptions {
+            constants: &[],
+            zero_initialize_workgroup_memory: false,
+        },
+        cache: None,
+        label: Some("hash_proofs"),
+        layout: Some(&pipeline_layout),
+        module,
+        entry_point: Some("hash_proofs"),
+    });
+
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("hash_proofs"),
+        layout: &bind_group_layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: proofs_gpu.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: proof_hashes_gpu.as_entire_binding(),
             },
         ],
     });

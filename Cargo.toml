@@ -29,7 +29,8 @@ members = [
 ]
 
 [workspace.dependencies]
-ab-blake3 = "0.2.0"
+# TODO: Switch to crates.io version once 0.2.2 is published
+ab-blake3 = { version = "0.2.2", git = "https://github.com/nazar-pc/abundance", rev = "ac8b5ca977768a4a0ea475a2362172b833a222b3" }
 ab-chacha8 = "0.1.1"
 ab-proof-of-space = { path = "shared/ab-proof-of-space", default-features = false }
 ab-proof-of-space-gpu = { path = "shared/ab-proof-of-space-gpu", default-features = false }

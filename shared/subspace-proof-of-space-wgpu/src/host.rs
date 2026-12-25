@@ -8,8 +8,9 @@ use ab_proof_of_space_gpu::GpuRecordsEncoderInstance;
 use std::ops::DerefMut;
 use std::simd::Simd;
 use subspace_core_primitives::ScalarBytes;
+use subspace_core_primitives::hashes::Blake3Hash;
 use subspace_core_primitives::pieces::Record;
-use subspace_core_primitives::pos::{PosProof, PosSeed};
+use subspace_core_primitives::pos::PosSeed;
 use subspace_erasure_coding::ErasureCoding;
 use subspace_kzg::Scalar;
 
@@ -39,11 +40,11 @@ impl WgpuDevice {
         record: &mut Record,
         encoded_chunks_used_output: impl ExactSizeIterator<Item = impl DerefMut<Target = bool>>,
     ) -> Result<(), String> {
-        let proofs = self
+        let proof_hashes = self
             .instance
             .create_proofs(seed)
             .map_err(|error| error.to_string())?;
-        let proofs = proofs.proofs();
+        let proof_hashes = proof_hashes.proof_hashes();
 
         let parity_record_chunks = self
             .erasure_coding
@@ -64,8 +65,8 @@ impl WgpuDevice {
         let encoded_chunks_used = encode_record(
             record,
             &parity_record_chunks,
-            &proofs.found_proofs,
-            &proofs.proofs,
+            &proof_hashes.found_proofs,
+            &proof_hashes.hashes,
         );
 
         encoded_chunks_used_output
@@ -78,8 +79,8 @@ impl WgpuDevice {
 
 /// Encode record chunks with proofs created on the GPU and return which s-buckets were used.
 ///
-/// `proofs` contains proofs for the first s-buckets that have them according to `found_proofs`,
-/// without gaps. The first [`Record::NUM_CHUNKS`] are used.
+/// `proof_hashes` contains hashes of proofs for the first s-buckets that have them according to
+/// `found_proofs`, without gaps. The first [`Record::NUM_CHUNKS`] are used.
 ///
 /// If there are fewer proofs than record chunks, the rest of the record is filled with unencoded
 /// chunks of the first unused s-buckets, the same way as on the CPU.
@@ -87,11 +88,11 @@ fn encode_record(
     record: &mut Record,
     parity_record_chunks: &[[u8; ScalarBytes::FULL_BYTES]],
     found_proofs: &[u8; Record::NUM_S_BUCKETS / u8::BITS as usize],
-    proofs: &[PosProof; Record::NUM_CHUNKS],
+    proof_hashes: &[Blake3Hash; Record::NUM_CHUNKS],
 ) -> Vec<bool> {
     let source_record_chunks = record.to_vec();
 
-    let mut proofs = proofs.iter();
+    let mut proof_hashes = proof_hashes.iter();
     let mut encoded_chunks_used = vec![false; Record::NUM_S_BUCKETS];
     let mut chunks_scratch =
         Vec::<[u8; ScalarBytes::FULL_BYTES]>::with_capacity(Record::NUM_S_BUCKETS);
@@ -104,9 +105,13 @@ fn encode_record(
 
         let proof_found =
             (found_proofs[s_bucket / u8::BITS as usize] >> (s_bucket % u8::BITS as usize)) & 1 == 1;
-        let maybe_proof = if proof_found { proofs.next() } else { None };
-        let encoded_chunk = if let Some(proof) = maybe_proof {
-            (Simd::from(*record_chunk) ^ Simd::from(*proof.hash())).to_array()
+        let maybe_proof_hash = if proof_found {
+            proof_hashes.next()
+        } else {
+            None
+        };
+        let encoded_chunk = if let Some(proof_hash) = maybe_proof_hash {
+            (Simd::from(*record_chunk) ^ Simd::from(**proof_hash)).to_array()
         } else {
             // Dummy value indicating no proof or that enough proofs were used already
             [0; ScalarBytes::FULL_BYTES]

@@ -1,8 +1,8 @@
 use crate::shader::constants::{
     NUM_CHUNKS, NUM_MATCH_BUCKETS, REDUCED_MATCHES_COUNT, TABLE_1_SIZE,
 };
+use crate::shader::find_proofs::WORKGROUP_SIZE;
 use crate::shader::find_proofs::cpu_tests::find_proofs_correct;
-use crate::shader::find_proofs::{ProofsHost, WORKGROUP_SIZE};
 use crate::shader::select_shader_features_limits;
 use crate::shader::types::Position;
 use chacha20::ChaCha8Rng;
@@ -335,7 +335,7 @@ async fn find_proofs_adapter(
 
     let proofs_host = device.create_buffer(&BufferDescriptor {
         label: None,
-        size: size_of::<ProofsHost>() as BufferAddress,
+        size: size_of::<[PosProof; NUM_CHUNKS]>() as BufferAddress,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -404,14 +404,14 @@ async fn find_proofs_adapter(
             .get_mapped_range(..)
             .unwrap()
             .as_ptr()
-            .cast::<ProofsHost>();
+            .cast::<[PosProof; NUM_CHUNKS]>();
         // SAFETY: The pointer points to correctly initialized and aligned memory
         let proofs_ref = unsafe { &*proofs_host_ptr };
 
         // SAFETY: Contents is `MaybeUninit`
         let mut proofs =
             unsafe { Box::<[MaybeUninit<PosProof>; NUM_CHUNKS]>::new_uninit().assume_init() };
-        proofs.write_copy_of_slice(&proofs_ref.proofs);
+        proofs.write_copy_of_slice(proofs_ref);
         // SAFETY: Just initialized
         unsafe {
             let ptr = Box::into_raw(proofs);

@@ -11,7 +11,6 @@
     generic_const_args,
     generic_const_items,
     min_generic_const_args,
-    mut_restriction,
     step_trait
 )]
 #![expect(incomplete_features, reason = "generic_const_*")]
@@ -35,9 +34,9 @@ pub mod shader;
 
 // TODO: Remove gate after https://github.com/Rust-GPU/rust-gpu/pull/249
 #[cfg(not(target_arch = "spirv"))]
-pub use crate::shader::find_proofs::ProofsHost;
-#[cfg(not(target_arch = "spirv"))]
-pub use host::{Device, GpuRecordsEncoderInstance, ProofsHostWrapper, RecordEncodingError};
+pub use host::{
+    Device, GpuRecordsEncoderInstance, ProofHashes, ProofHashesWrapper, RecordEncodingError,
+};
 #[cfg(not(target_arch = "spirv"))]
 use subspace_core_primitives::pos::PosProof;
 #[cfg(not(target_arch = "spirv"))]

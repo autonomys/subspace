@@ -3,7 +3,7 @@ mod gpu_tests;
 
 use crate::shader::constants::{NUM_CHUNKS, NUM_S_BUCKETS};
 use crate::shader::find_matches_and_compute_f7::{NUM_ELEMENTS_PER_S_BUCKET, ProofTargets};
-use crate::shader::find_proofs::Proofs;
+use crate::shader::mark_found_proofs::FOUND_PROOFS_U32_WORDS;
 use crate::shader::types::{Position, PositionExt};
 use core::mem::MaybeUninit;
 use spirv_std_nightly::arch::{atomic_i_add, workgroup_memory_barrier_with_group_sync};
@@ -27,7 +27,7 @@ const {
 ///
 /// There are usually more s-buckets with proofs than that, the rest of them are not used. The index
 /// in `proof_targets` is the number of preceding s-buckets with proofs, so there are no gaps.
-/// `proofs` must already contain which s-buckets have proofs, see
+/// `found_proofs` has a bit for each s-bucket, see
 /// [`mark_found_proofs`](crate::shader::mark_found_proofs).
 ///
 /// If there are fewer s-buckets with proofs, then the rest of `proof_targets` is not written.
@@ -43,7 +43,8 @@ pub fn select_proof_targets(
              NUM_S_BUCKETS],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] buckets: &[[ProofTargets; NUM_ELEMENTS_PER_S_BUCKET];
          NUM_S_BUCKETS],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] proofs: &Proofs,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)]
+    found_proofs: &[u32; FOUND_PROOFS_U32_WORDS],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] proof_targets: &mut [MaybeUninit<[Position; 2]>;
              NUM_CHUNKS],
     #[spirv(workgroup)] num_preceding_proofs: &mut u32,
@@ -51,10 +52,7 @@ pub fn select_proof_targets(
     let local_invocation_id = local_invocation_id.x;
     let workgroup_id = workgroup_id.x;
 
-    let count_proofs = |word_index: u32| {
-        // SAFETY: Initialized by `mark_found_proofs` shader
-        unsafe { proofs.found_proofs[word_index as usize].assume_init() }.count_ones()
-    };
+    let count_proofs = |word_index: u32| found_proofs[word_index as usize].count_ones();
 
     // Count proofs in all preceding workgroups together
     if local_invocation_id < workgroup_id {
@@ -98,9 +96,7 @@ pub fn select_proof_targets(
             proof_index += count_proofs(first_word_index + previous_word_offset);
         }
 
-        // SAFETY: Initialized by `mark_found_proofs` shader
-        let last_word =
-            unsafe { proofs.found_proofs[(first_word_index + word_offset) as usize].assume_init() };
+        let last_word = found_proofs[(first_word_index + word_offset) as usize];
         // Only keep bits of s-buckets before this one
         let last_word_mask = (1 << (local_invocation_id % u32::BITS)) - 1;
 
