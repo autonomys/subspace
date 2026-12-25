@@ -248,10 +248,8 @@ pub struct GpuRecordsEncoderInstance {
     proofs_gpu: Buffer,
     bind_group_compute_f1: BindGroup,
     compute_pipeline_compute_f1: ComputePipeline,
-    bind_group_sort_buckets_a: BindGroup,
-    compute_pipeline_sort_buckets_a: ComputePipeline,
-    bind_group_sort_buckets_b: BindGroup,
-    compute_pipeline_sort_buckets_b: ComputePipeline,
+    bind_group_sort_buckets: BindGroup,
+    compute_pipeline_sort_buckets: ComputePipeline,
     bind_group_find_matches_and_compute_f2: BindGroup,
     compute_pipeline_find_matches_and_compute_f2: ComputePipeline,
     bind_group_find_matches_and_compute_f3: BindGroup,
@@ -306,16 +304,16 @@ impl GpuRecordsEncoderInstance {
         // Reuse the same buffer as `bucket_sizes_gpu`, they are not overlapping in use
         let table_6_proof_targets_sizes_gpu = bucket_sizes_gpu.clone();
 
-        let buckets_a_gpu = device.create_buffer(&BufferDescriptor {
-            label: Some("buckets_a_gpu"),
+        let buckets_gpu = device.create_buffer(&BufferDescriptor {
+            label: Some("buckets_gpu"),
             size: size_of::<[[PositionR; MAX_BUCKET_SIZE]; NUM_BUCKETS]>() as BufferAddress,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        let buckets_b_gpu = device.create_buffer(&BufferDescriptor {
-            label: Some("buckets_b_gpu"),
-            size: buckets_a_gpu.size(),
+        let sorted_buckets_gpu = device.create_buffer(&BufferDescriptor {
+            label: Some("sorted_buckets_gpu"),
+            size: buckets_gpu.size(),
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -397,31 +395,24 @@ impl GpuRecordsEncoderInstance {
                 &module,
                 &initial_state_gpu,
                 &bucket_sizes_gpu,
-                &buckets_a_gpu,
+                &buckets_gpu,
             );
-        let (bind_group_sort_buckets_a, compute_pipeline_sort_buckets_a) =
+        let (bind_group_sort_buckets, compute_pipeline_sort_buckets) =
             bind_group_and_pipeline_sort_buckets(
                 &device,
                 &module,
                 &bucket_sizes_gpu,
-                &buckets_a_gpu,
-            );
-
-        let (bind_group_sort_buckets_b, compute_pipeline_sort_buckets_b) =
-            bind_group_and_pipeline_sort_buckets(
-                &device,
-                &module,
-                &bucket_sizes_gpu,
-                &buckets_b_gpu,
+                &buckets_gpu,
+                &sorted_buckets_gpu,
             );
 
         let (bind_group_find_matches_and_compute_f2, compute_pipeline_find_matches_and_compute_f2) =
             bind_group_and_pipeline_find_matches_and_compute_f2(
                 &device,
                 &module,
-                &buckets_a_gpu,
+                &sorted_buckets_gpu,
                 &bucket_sizes_gpu,
-                &buckets_b_gpu,
+                &buckets_gpu,
                 &positions_f2_gpu,
                 &metadatas_b_gpu,
             );
@@ -430,10 +421,10 @@ impl GpuRecordsEncoderInstance {
             bind_group_and_pipeline_find_matches_and_compute_fn::<3>(
                 &device,
                 &module,
-                &buckets_b_gpu,
+                &sorted_buckets_gpu,
                 &metadatas_b_gpu,
                 &bucket_sizes_gpu,
-                &buckets_a_gpu,
+                &buckets_gpu,
                 &positions_f3_gpu,
                 &metadatas_a_gpu,
             );
@@ -442,10 +433,10 @@ impl GpuRecordsEncoderInstance {
             bind_group_and_pipeline_find_matches_and_compute_fn::<4>(
                 &device,
                 &module,
-                &buckets_a_gpu,
+                &sorted_buckets_gpu,
                 &metadatas_a_gpu,
                 &bucket_sizes_gpu,
-                &buckets_b_gpu,
+                &buckets_gpu,
                 &positions_f4_gpu,
                 &metadatas_b_gpu,
             );
@@ -454,10 +445,10 @@ impl GpuRecordsEncoderInstance {
             bind_group_and_pipeline_find_matches_and_compute_fn::<5>(
                 &device,
                 &module,
-                &buckets_b_gpu,
+                &sorted_buckets_gpu,
                 &metadatas_b_gpu,
                 &bucket_sizes_gpu,
-                &buckets_a_gpu,
+                &buckets_gpu,
                 &positions_f5_gpu,
                 &metadatas_a_gpu,
             );
@@ -466,10 +457,10 @@ impl GpuRecordsEncoderInstance {
             bind_group_and_pipeline_find_matches_and_compute_fn::<6>(
                 &device,
                 &module,
-                &buckets_a_gpu,
+                &sorted_buckets_gpu,
                 &metadatas_a_gpu,
                 &bucket_sizes_gpu,
-                &buckets_b_gpu,
+                &buckets_gpu,
                 &positions_f6_gpu,
                 &metadatas_b_gpu,
             );
@@ -478,7 +469,7 @@ impl GpuRecordsEncoderInstance {
             bind_group_and_pipeline_find_matches_and_compute_f7(
                 &device,
                 &module,
-                &buckets_b_gpu,
+                &sorted_buckets_gpu,
                 &metadatas_b_gpu,
                 &table_6_proof_targets_sizes_gpu,
                 &table_6_proof_targets_gpu,
@@ -509,10 +500,8 @@ impl GpuRecordsEncoderInstance {
             proofs_gpu,
             bind_group_compute_f1,
             compute_pipeline_compute_f1,
-            bind_group_sort_buckets_a,
-            compute_pipeline_sort_buckets_a,
-            bind_group_sort_buckets_b,
-            compute_pipeline_sort_buckets_b,
+            bind_group_sort_buckets,
+            compute_pipeline_sort_buckets,
             bind_group_find_matches_and_compute_f2,
             compute_pipeline_find_matches_and_compute_f2,
             bind_group_find_matches_and_compute_f3,
@@ -576,48 +565,48 @@ impl GpuRecordsEncoderInstance {
                 1,
             );
 
-            cpass.set_bind_group(0, &self.bind_group_sort_buckets_a, &[]);
-            cpass.set_pipeline(&self.compute_pipeline_sort_buckets_a);
+            cpass.set_bind_group(0, &self.bind_group_sort_buckets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_sort_buckets);
             cpass.dispatch_workgroups(NUM_BUCKETS as u32, 1, 1);
 
             cpass.set_bind_group(0, &self.bind_group_find_matches_and_compute_f2, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_matches_and_compute_f2);
             cpass.dispatch_workgroups(NUM_MATCH_BUCKETS as u32, 1, 1);
 
-            cpass.set_bind_group(0, &self.bind_group_sort_buckets_b, &[]);
-            cpass.set_pipeline(&self.compute_pipeline_sort_buckets_b);
+            cpass.set_bind_group(0, &self.bind_group_sort_buckets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_sort_buckets);
             cpass.dispatch_workgroups(NUM_BUCKETS as u32, 1, 1);
 
             cpass.set_bind_group(0, &self.bind_group_find_matches_and_compute_f3, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_matches_and_compute_f3);
             cpass.dispatch_workgroups(NUM_MATCH_BUCKETS as u32, 1, 1);
 
-            cpass.set_bind_group(0, &self.bind_group_sort_buckets_a, &[]);
-            cpass.set_pipeline(&self.compute_pipeline_sort_buckets_a);
+            cpass.set_bind_group(0, &self.bind_group_sort_buckets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_sort_buckets);
             cpass.dispatch_workgroups(NUM_BUCKETS as u32, 1, 1);
 
             cpass.set_bind_group(0, &self.bind_group_find_matches_and_compute_f4, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_matches_and_compute_f4);
             cpass.dispatch_workgroups(NUM_MATCH_BUCKETS as u32, 1, 1);
 
-            cpass.set_bind_group(0, &self.bind_group_sort_buckets_b, &[]);
-            cpass.set_pipeline(&self.compute_pipeline_sort_buckets_b);
+            cpass.set_bind_group(0, &self.bind_group_sort_buckets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_sort_buckets);
             cpass.dispatch_workgroups(NUM_BUCKETS as u32, 1, 1);
 
             cpass.set_bind_group(0, &self.bind_group_find_matches_and_compute_f5, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_matches_and_compute_f5);
             cpass.dispatch_workgroups(NUM_MATCH_BUCKETS as u32, 1, 1);
 
-            cpass.set_bind_group(0, &self.bind_group_sort_buckets_a, &[]);
-            cpass.set_pipeline(&self.compute_pipeline_sort_buckets_a);
+            cpass.set_bind_group(0, &self.bind_group_sort_buckets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_sort_buckets);
             cpass.dispatch_workgroups(NUM_BUCKETS as u32, 1, 1);
 
             cpass.set_bind_group(0, &self.bind_group_find_matches_and_compute_f6, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_matches_and_compute_f6);
             cpass.dispatch_workgroups(NUM_MATCH_BUCKETS as u32, 1, 1);
 
-            cpass.set_bind_group(0, &self.bind_group_sort_buckets_b, &[]);
-            cpass.set_pipeline(&self.compute_pipeline_sort_buckets_b);
+            cpass.set_bind_group(0, &self.bind_group_sort_buckets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_sort_buckets);
             cpass.dispatch_workgroups(NUM_BUCKETS as u32, 1, 1);
 
             cpass.set_bind_group(0, &self.bind_group_find_matches_and_compute_f7, &[]);
@@ -775,6 +764,7 @@ fn bind_group_and_pipeline_sort_buckets(
     module: &ShaderModule,
     bucket_sizes_gpu: &Buffer,
     buckets_gpu: &Buffer,
+    sorted_buckets_gpu: &Buffer,
 ) -> (BindGroup, ComputePipeline) {
     let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("sort_buckets"),
@@ -791,6 +781,16 @@ fn bind_group_and_pipeline_sort_buckets(
             },
             BindGroupLayoutEntry {
                 binding: 1,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
                 count: None,
                 visibility: ShaderStages::COMPUTE,
                 ty: BindingType::Buffer {
@@ -831,6 +831,10 @@ fn bind_group_and_pipeline_sort_buckets(
             BindGroupEntry {
                 binding: 1,
                 resource: buckets_gpu.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: sorted_buckets_gpu.as_entire_binding(),
             },
         ],
     });
