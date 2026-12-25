@@ -14,6 +14,14 @@ pub const NUM_S_BUCKETS: usize = 2usize.pow(16);
 const {
     assert!(NUM_S_BUCKETS == subspace_core_primitives::pieces::Record::NUM_S_BUCKETS);
 }
+// TODO: Replace this constant with usage of `Record::NUM_CHUNKS` after
+//  https://github.com/Rust-GPU/rust-gpu/pull/249 is merged
+/// Number of proofs that are necessary to encode a record
+pub const NUM_CHUNKS: usize = 2usize.pow(15);
+#[cfg(not(target_arch = "spirv"))]
+const {
+    assert!(NUM_CHUNKS == subspace_core_primitives::pieces::Record::NUM_CHUNKS);
+}
 /// Upper bound of the number of entries in a bucket, which must not be exceeded with overwhelming
 /// probability since bucket contents are written without bounds checks.
 ///

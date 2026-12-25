@@ -1,7 +1,6 @@
 use crate::shader::constants::{
-    NUM_MATCH_BUCKETS, NUM_S_BUCKETS, REDUCED_MATCHES_COUNT, TABLE_1_SIZE,
+    NUM_CHUNKS, NUM_MATCH_BUCKETS, REDUCED_MATCHES_COUNT, TABLE_1_SIZE,
 };
-use crate::shader::find_matches_and_compute_f7::{NUM_ELEMENTS_PER_S_BUCKET, ProofTargets};
 use crate::shader::find_proofs::cpu_tests::find_proofs_correct;
 use crate::shader::find_proofs::{ProofsHost, WORKGROUP_SIZE};
 use crate::shader::select_shader_features_limits;
@@ -11,7 +10,6 @@ use futures::executor::block_on;
 use rand::prelude::*;
 use std::mem::MaybeUninit;
 use std::{array, slice};
-use subspace_core_primitives::pieces::Record;
 use subspace_core_primitives::pos::PosProof;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
@@ -47,49 +45,6 @@ fn generate_positions(
     }
 }
 
-fn generate_buckets(
-    rng: &mut ChaCha8Rng,
-) -> (
-    Box<[u32; NUM_S_BUCKETS]>,
-    Box<[[ProofTargets; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS]>,
-) {
-    // Ensure exactly `Record::NUM_CHUNKS` elements have non-zero bucket size
-    let mut bucket_sizes = Box::new(array::from_fn::<_, NUM_S_BUCKETS, _>(|_| {
-        // Must not be zero, we'll zero some of these later
-        rng.random_range(1..=NUM_ELEMENTS_PER_S_BUCKET as u32)
-    }));
-    bucket_sizes[..Record::NUM_CHUNKS].fill(0);
-    bucket_sizes.shuffle(rng);
-
-    // SAFETY: Contents is `MaybeUninit`
-    let mut buckets = unsafe {
-        Box::<[[MaybeUninit<ProofTargets>; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS]>::new_uninit()
-            .assume_init()
-    };
-
-    for (absolute_position, proof_targets) in buckets.as_flattened_mut().iter_mut().enumerate() {
-        proof_targets.write(ProofTargets {
-            absolute_position: absolute_position as u32,
-            positions: [
-                rng.random_range(0..REDUCED_MATCHES_COUNT * NUM_MATCH_BUCKETS) as u32,
-                rng.random_range(0..REDUCED_MATCHES_COUNT * NUM_MATCH_BUCKETS) as u32,
-            ],
-        });
-    }
-
-    // SAFETY: Just initialized
-    let mut buckets = unsafe {
-        let ptr = Box::into_raw(buckets);
-        Box::from_raw(ptr.cast::<[[ProofTargets; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS]>())
-    };
-
-    for bucket in &mut buckets {
-        bucket.shuffle(rng);
-    }
-
-    (bucket_sizes, buckets)
-}
-
 #[test]
 fn find_proofs_gpu() {
     let mut rng = ChaCha8Rng::from_seed(Default::default());
@@ -105,49 +60,37 @@ fn find_proofs_gpu() {
     let table_5_positions = generate_positions(&mut rng);
     let table_6_positions = generate_positions(&mut rng);
 
-    let (bucket_sizes, buckets) = generate_buckets(&mut rng);
+    let proof_targets = Box::new(array::from_fn::<_, NUM_CHUNKS, _>(|_| {
+        [
+            rng.random_range(0..REDUCED_MATCHES_COUNT * NUM_MATCH_BUCKETS) as u32,
+            rng.random_range(0..REDUCED_MATCHES_COUNT * NUM_MATCH_BUCKETS) as u32,
+        ]
+    }));
 
-    let Some((actual_found_proofs, actual_proofs)) = block_on(find_proofs(
+    let Some(actual_proofs) = block_on(find_proofs(
         &table_2_positions,
         &table_3_positions,
         &table_4_positions,
         &table_5_positions,
         &table_6_positions,
-        &bucket_sizes,
-        &buckets,
+        &proof_targets,
     )) else {
         panic!("No compatible device detected, can't run tests");
     };
 
-    let (expected_found_proofs, expected_proofs) = find_proofs_correct(
+    let expected_proofs = find_proofs_correct(
         &table_2_positions,
         &table_3_positions,
         &table_4_positions,
         &table_5_positions,
         &table_6_positions,
-        &bucket_sizes,
-        &buckets,
+        &proof_targets,
     );
 
-    for (byte_index, (expected, actual)) in expected_found_proofs
-        .iter()
-        .zip(actual_found_proofs.iter())
-        .enumerate()
+    assert_eq!(expected_proofs.len(), actual_proofs.len());
+    for (index, (expected, actual)) in expected_proofs.iter().zip(actual_proofs.iter()).enumerate()
     {
-        assert_eq!(
-            expected, actual,
-            "byte_index={byte_index} expected={expected:#b} actual={actual:#b}",
-        );
-    }
-    for (s_bucket, ((expected, actual), &bucket_size)) in expected_proofs
-        .iter()
-        .zip(actual_proofs.iter())
-        .zip(bucket_sizes.iter())
-        .enumerate()
-    {
-        if bucket_size != 0 {
-            assert_eq!(expected, &**actual, "s_bucket={s_bucket}");
-        }
+        assert_eq!(expected, &**actual, "index={index}");
     }
 }
 
@@ -157,12 +100,8 @@ async fn find_proofs(
     table_4_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_5_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_6_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
-    bucket_sizes: &[u32; NUM_S_BUCKETS],
-    buckets: &[[ProofTargets; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS],
-) -> Option<(
-    Box<[u8; Record::NUM_S_BUCKETS / u8::BITS as usize]>,
-    Box<[PosProof; NUM_S_BUCKETS]>,
-)> {
+    proof_targets: &[[Position; 2]; NUM_CHUNKS],
+) -> Option<Box<[PosProof; NUM_CHUNKS]>> {
     let backends = Backends::from_env().unwrap_or(Backends::METAL | Backends::VULKAN);
     let instance = Instance::new(InstanceDescriptor {
         backends,
@@ -184,8 +123,7 @@ async fn find_proofs(
             table_4_positions,
             table_5_positions,
             table_6_positions,
-            bucket_sizes,
-            buckets,
+            proof_targets,
             adapter,
         )
         .await
@@ -206,20 +144,15 @@ async fn find_proofs(
     result
 }
 
-#[expect(clippy::too_many_arguments, reason = "Fine for tests")]
 async fn find_proofs_adapter(
     table_2_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_3_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_4_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_5_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
     table_6_positions: &[[[Position; 2]; REDUCED_MATCHES_COUNT]; NUM_MATCH_BUCKETS],
-    bucket_sizes: &[u32; NUM_S_BUCKETS],
-    buckets: &[[ProofTargets; NUM_ELEMENTS_PER_S_BUCKET]; NUM_S_BUCKETS],
+    proof_targets: &[[Position; 2]; NUM_CHUNKS],
     adapter: Adapter,
-) -> Option<(
-    Box<[u8; Record::NUM_S_BUCKETS / u8::BITS as usize]>,
-    Box<[PosProof; NUM_S_BUCKETS]>,
-)> {
+) -> Option<Box<[PosProof; NUM_CHUNKS]>> {
     let (shader, required_features, required_limits) = select_shader_features_limits(&adapter)?;
 
     let (device, queue) = adapter
@@ -294,21 +227,11 @@ async fn find_proofs_adapter(
                 ty: BindingType::Buffer {
                     has_dynamic_offset: false,
                     min_binding_size: None,
-                    ty: BufferBindingType::Storage { read_only: false },
-                },
-            },
-            BindGroupLayoutEntry {
-                binding: 6,
-                count: None,
-                visibility: ShaderStages::COMPUTE,
-                ty: BindingType::Buffer {
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
                     ty: BufferBindingType::Storage { read_only: true },
                 },
             },
             BindGroupLayoutEntry {
-                binding: 7,
+                binding: 6,
                 count: None,
                 visibility: ShaderStages::COMPUTE,
                 ty: BindingType::Buffer {
@@ -398,23 +321,14 @@ async fn find_proofs_adapter(
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
     });
 
-    let bucket_sizes_gpu = device.create_buffer_init(&BufferInitDescriptor {
+    let proof_targets_gpu = device.create_buffer_init(&BufferInitDescriptor {
         label: None,
         // SAFETY: Initialized bytes of the correct length
         contents: unsafe {
             slice::from_raw_parts(
-                bucket_sizes.as_ptr().cast::<u8>(),
-                size_of_val(bucket_sizes),
+                proof_targets.as_ptr().cast::<u8>(),
+                size_of_val(proof_targets),
             )
-        },
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-    });
-
-    let buckets_gpu = device.create_buffer_init(&BufferInitDescriptor {
-        label: None,
-        // SAFETY: Initialized bytes of the correct length
-        contents: unsafe {
-            slice::from_raw_parts(buckets.as_ptr().cast::<u8>(), size_of_val(buckets))
         },
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
     });
@@ -459,14 +373,10 @@ async fn find_proofs_adapter(
             },
             BindGroupEntry {
                 binding: 5,
-                resource: bucket_sizes_gpu.as_entire_binding(),
+                resource: proof_targets_gpu.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 6,
-                resource: buckets_gpu.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 7,
                 resource: proofs_gpu.as_entire_binding(),
             },
         ],
@@ -478,7 +388,7 @@ async fn find_proofs_adapter(
         let mut cpass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
         cpass.set_bind_group(0, &bind_group, &[]);
         cpass.set_pipeline(&compute_pipeline);
-        cpass.dispatch_workgroups(NUM_S_BUCKETS as u32 / WORKGROUP_SIZE, 1, 1);
+        cpass.dispatch_workgroups(NUM_CHUNKS as u32 / WORKGROUP_SIZE, 1, 1);
     }
 
     encoder.copy_buffer_to_buffer(&proofs_gpu, 0, &proofs_host, 0, proofs_host.size());
@@ -489,7 +399,7 @@ async fn find_proofs_adapter(
 
     device.poll(PollType::wait_indefinitely()).unwrap();
 
-    let (found_proofs, proofs) = {
+    let proofs = {
         let proofs_host_ptr = proofs_host
             .get_mapped_range(..)
             .unwrap()
@@ -498,20 +408,17 @@ async fn find_proofs_adapter(
         // SAFETY: The pointer points to correctly initialized and aligned memory
         let proofs_ref = unsafe { &*proofs_host_ptr };
 
-        let found_proofs = Box::new(proofs_ref.found_proofs);
         // SAFETY: Contents is `MaybeUninit`
         let mut proofs =
-            unsafe { Box::<[MaybeUninit<PosProof>; NUM_S_BUCKETS]>::new_uninit().assume_init() };
+            unsafe { Box::<[MaybeUninit<PosProof>; NUM_CHUNKS]>::new_uninit().assume_init() };
         proofs.write_copy_of_slice(&proofs_ref.proofs);
         // SAFETY: Just initialized
-        let proofs = unsafe {
+        unsafe {
             let ptr = Box::into_raw(proofs);
-            Box::from_raw(ptr.cast::<[PosProof; NUM_S_BUCKETS]>())
-        };
-
-        (found_proofs, proofs)
+            Box::from_raw(ptr.cast::<[PosProof; NUM_CHUNKS]>())
+        }
     };
     proofs_host.unmap();
 
-    Some((found_proofs, proofs))
+    Some(proofs)
 }

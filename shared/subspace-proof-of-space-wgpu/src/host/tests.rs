@@ -36,9 +36,9 @@ fn check_encode_record(s_buckets_with_proofs: &[usize]) {
         found_proofs[s_bucket / u8::BITS as usize] |= 1 << (s_bucket % u8::BITS as usize);
     }
     // Contents of proofs that were not found is arbitrary and must not be used
-    let mut proofs = vec![PosProof::from([0xff; PosProof::SIZE]); Record::NUM_S_BUCKETS];
-    for &s_bucket in s_buckets_with_proofs {
-        proofs[s_bucket] = proof(s_bucket);
+    let mut proofs = vec![PosProof::from([0xff; PosProof::SIZE]); Record::NUM_CHUNKS];
+    for (output, &s_bucket) in proofs.iter_mut().zip(s_buckets_with_proofs) {
+        *output = proof(s_bucket);
     }
 
     let mut record = Record::new_boxed();

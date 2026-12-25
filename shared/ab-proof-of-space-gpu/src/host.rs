@@ -1,11 +1,13 @@
 use crate::shader::constants::{
-    MAX_BUCKET_SIZE, NUM_BUCKETS, NUM_MATCH_BUCKETS, NUM_S_BUCKETS, REDUCED_MATCHES_COUNT,
-    TABLE_1_SIZE,
+    MAX_BUCKET_SIZE, NUM_BUCKETS, NUM_CHUNKS, NUM_MATCH_BUCKETS, NUM_S_BUCKETS,
+    REDUCED_MATCHES_COUNT, TABLE_1_SIZE,
 };
 use crate::shader::find_matches_and_compute_f7::{NUM_ELEMENTS_PER_S_BUCKET, ProofTargets};
 use crate::shader::find_proofs::ProofsHost;
 use crate::shader::types::{Metadata, Position, PositionR};
-use crate::shader::{compute_f1, find_proofs, select_shader_features_limits};
+use crate::shader::{
+    compute_f1, find_proofs, mark_found_proofs, select_proof_targets, select_shader_features_limits,
+};
 use ab_chacha8::{ChaCha8Block, ChaCha8State, block_to_bytes};
 use futures::stream::FuturesOrdered;
 use futures::{StreamExt, TryStreamExt};
@@ -262,6 +264,10 @@ pub struct GpuRecordsEncoderInstance {
     compute_pipeline_find_matches_and_compute_f6: ComputePipeline,
     bind_group_find_matches_and_compute_f7: BindGroup,
     compute_pipeline_find_matches_and_compute_f7: ComputePipeline,
+    bind_group_mark_found_proofs: BindGroup,
+    compute_pipeline_mark_found_proofs: ComputePipeline,
+    bind_group_select_proof_targets: BindGroup,
+    compute_pipeline_select_proof_targets: ComputePipeline,
     bind_group_find_proofs: BindGroup,
     compute_pipeline_find_proofs: ComputePipeline,
 }
@@ -475,6 +481,31 @@ impl GpuRecordsEncoderInstance {
                 &table_6_proof_targets_gpu,
             );
 
+        let proof_targets_gpu = device.create_buffer(&BufferDescriptor {
+            label: Some("proof_targets_gpu"),
+            size: size_of::<[[Position; 2]; NUM_CHUNKS]>() as BufferAddress,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let (bind_group_mark_found_proofs, compute_pipeline_mark_found_proofs) =
+            bind_group_and_pipeline_mark_found_proofs(
+                &device,
+                &module,
+                &table_6_proof_targets_sizes_gpu,
+                &proofs_gpu,
+            );
+
+        let (bind_group_select_proof_targets, compute_pipeline_select_proof_targets) =
+            bind_group_and_pipeline_select_proof_targets(
+                &device,
+                &module,
+                &table_6_proof_targets_sizes_gpu,
+                &table_6_proof_targets_gpu,
+                &proofs_gpu,
+                &proof_targets_gpu,
+            );
+
         let (bind_group_find_proofs, compute_pipeline_find_proofs) =
             bind_group_and_pipeline_find_proofs(
                 &device,
@@ -484,8 +515,7 @@ impl GpuRecordsEncoderInstance {
                 &positions_f4_gpu,
                 &positions_f5_gpu,
                 &positions_f6_gpu,
-                &table_6_proof_targets_sizes_gpu,
-                &table_6_proof_targets_gpu,
+                &proof_targets_gpu,
                 &proofs_gpu,
             );
 
@@ -514,6 +544,10 @@ impl GpuRecordsEncoderInstance {
             compute_pipeline_find_matches_and_compute_f6,
             bind_group_find_matches_and_compute_f7,
             compute_pipeline_find_matches_and_compute_f7,
+            bind_group_mark_found_proofs,
+            compute_pipeline_mark_found_proofs,
+            bind_group_select_proof_targets,
+            compute_pipeline_select_proof_targets,
             bind_group_find_proofs,
             compute_pipeline_find_proofs,
         }
@@ -613,9 +647,27 @@ impl GpuRecordsEncoderInstance {
             cpass.set_pipeline(&self.compute_pipeline_find_matches_and_compute_f7);
             cpass.dispatch_workgroups(NUM_MATCH_BUCKETS as u32, 1, 1);
 
+            cpass.set_bind_group(0, &self.bind_group_mark_found_proofs, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_mark_found_proofs);
+            cpass.dispatch_workgroups(
+                NUM_S_BUCKETS as u32
+                    / (mark_found_proofs::WORKGROUP_SIZE
+                        * mark_found_proofs::S_BUCKETS_PER_INVOCATION),
+                1,
+                1,
+            );
+
+            cpass.set_bind_group(0, &self.bind_group_select_proof_targets, &[]);
+            cpass.set_pipeline(&self.compute_pipeline_select_proof_targets);
+            cpass.dispatch_workgroups(
+                NUM_S_BUCKETS as u32 / select_proof_targets::WORKGROUP_SIZE,
+                1,
+                1,
+            );
+
             cpass.set_bind_group(0, &self.bind_group_find_proofs, &[]);
             cpass.set_pipeline(&self.compute_pipeline_find_proofs);
-            cpass.dispatch_workgroups(NUM_S_BUCKETS as u32 / find_proofs::WORKGROUP_SIZE, 1, 1);
+            cpass.dispatch_workgroups(NUM_CHUNKS as u32 / find_proofs::WORKGROUP_SIZE, 1, 1);
         }
 
         encoder.copy_buffer_to_buffer(
@@ -1171,6 +1223,172 @@ fn bind_group_and_pipeline_find_matches_and_compute_f7(
     (bind_group, compute_pipeline)
 }
 
+fn bind_group_and_pipeline_mark_found_proofs(
+    device: &wgpu::Device,
+    module: &ShaderModule,
+    bucket_sizes_gpu: &Buffer,
+    proofs_gpu: &Buffer,
+) -> (BindGroup, ComputePipeline) {
+    let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("mark_found_proofs"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("mark_found_proofs"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let compute_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        compilation_options: PipelineCompilationOptions {
+            constants: &[],
+            zero_initialize_workgroup_memory: false,
+        },
+        cache: None,
+        label: Some("mark_found_proofs"),
+        layout: Some(&pipeline_layout),
+        module,
+        entry_point: Some("mark_found_proofs"),
+    });
+
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("mark_found_proofs"),
+        layout: &bind_group_layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: bucket_sizes_gpu.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: proofs_gpu.as_entire_binding(),
+            },
+        ],
+    });
+
+    (bind_group, compute_pipeline)
+}
+
+fn bind_group_and_pipeline_select_proof_targets(
+    device: &wgpu::Device,
+    module: &ShaderModule,
+    bucket_sizes_gpu: &Buffer,
+    buckets_gpu: &Buffer,
+    proofs_gpu: &Buffer,
+    proof_targets_gpu: &Buffer,
+) -> (BindGroup, ComputePipeline) {
+    let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("select_proof_targets"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: true },
+                },
+            },
+            BindGroupLayoutEntry {
+                binding: 3,
+                count: None,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                    ty: BufferBindingType::Storage { read_only: false },
+                },
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("select_proof_targets"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let compute_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        compilation_options: PipelineCompilationOptions {
+            constants: &[],
+            zero_initialize_workgroup_memory: true,
+        },
+        cache: None,
+        label: Some("select_proof_targets"),
+        layout: Some(&pipeline_layout),
+        module,
+        entry_point: Some("select_proof_targets"),
+    });
+
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("select_proof_targets"),
+        layout: &bind_group_layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: bucket_sizes_gpu.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: buckets_gpu.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: proofs_gpu.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: proof_targets_gpu.as_entire_binding(),
+            },
+        ],
+    });
+
+    (bind_group, compute_pipeline)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Both I/O and Vulkan stuff together take a lot of arguments"
@@ -1183,8 +1401,7 @@ fn bind_group_and_pipeline_find_proofs(
     table_4_positions_gpu: &Buffer,
     table_5_positions_gpu: &Buffer,
     table_6_positions_gpu: &Buffer,
-    bucket_sizes_gpu: &Buffer,
-    buckets_gpu: &Buffer,
+    proof_targets_gpu: &Buffer,
     proofs_gpu: &Buffer,
 ) -> (BindGroup, ComputePipeline) {
     let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -1247,21 +1464,11 @@ fn bind_group_and_pipeline_find_proofs(
                 ty: BindingType::Buffer {
                     has_dynamic_offset: false,
                     min_binding_size: None,
-                    ty: BufferBindingType::Storage { read_only: false },
-                },
-            },
-            BindGroupLayoutEntry {
-                binding: 6,
-                count: None,
-                visibility: ShaderStages::COMPUTE,
-                ty: BindingType::Buffer {
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
                     ty: BufferBindingType::Storage { read_only: true },
                 },
             },
             BindGroupLayoutEntry {
-                binding: 7,
+                binding: 6,
                 count: None,
                 visibility: ShaderStages::COMPUTE,
                 ty: BindingType::Buffer {
@@ -1317,14 +1524,10 @@ fn bind_group_and_pipeline_find_proofs(
             },
             BindGroupEntry {
                 binding: 5,
-                resource: bucket_sizes_gpu.as_entire_binding(),
+                resource: proof_targets_gpu.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 6,
-                resource: buckets_gpu.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 7,
                 resource: proofs_gpu.as_entire_binding(),
             },
         ],

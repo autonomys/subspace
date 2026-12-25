@@ -7,7 +7,9 @@ pub mod find_matches_and_compute_f7;
 pub mod find_matches_and_compute_fn;
 pub mod find_matches_in_buckets;
 pub mod find_proofs;
+pub mod mark_found_proofs;
 mod polyfills;
+pub mod select_proof_targets;
 #[cfg(not(target_arch = "spirv"))]
 mod shader_bytes;
 pub mod sort_buckets;

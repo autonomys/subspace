@@ -78,16 +78,20 @@ impl WgpuDevice {
 
 /// Encode record chunks with proofs created on the GPU and return which s-buckets were used.
 ///
+/// `proofs` contains proofs for the first s-buckets that have them according to `found_proofs`,
+/// without gaps. The first [`Record::NUM_CHUNKS`] are used.
+///
 /// If there are fewer proofs than record chunks, the rest of the record is filled with unencoded
 /// chunks of the first unused s-buckets, the same way as on the CPU.
 fn encode_record(
     record: &mut Record,
     parity_record_chunks: &[[u8; ScalarBytes::FULL_BYTES]],
     found_proofs: &[u8; Record::NUM_S_BUCKETS / u8::BITS as usize],
-    proofs: &[PosProof; Record::NUM_S_BUCKETS],
+    proofs: &[PosProof; Record::NUM_CHUNKS],
 ) -> Vec<bool> {
     let source_record_chunks = record.to_vec();
 
+    let mut proofs = proofs.iter();
     let mut encoded_chunks_used = vec![false; Record::NUM_S_BUCKETS];
     let mut chunks_scratch =
         Vec::<[u8; ScalarBytes::FULL_BYTES]>::with_capacity(Record::NUM_S_BUCKETS);
@@ -100,10 +104,11 @@ fn encode_record(
 
         let proof_found =
             (found_proofs[s_bucket / u8::BITS as usize] >> (s_bucket % u8::BITS as usize)) & 1 == 1;
-        let encoded_chunk = if proof_found {
-            (Simd::from(*record_chunk) ^ Simd::from(*proofs[s_bucket].hash())).to_array()
+        let maybe_proof = if proof_found { proofs.next() } else { None };
+        let encoded_chunk = if let Some(proof) = maybe_proof {
+            (Simd::from(*record_chunk) ^ Simd::from(*proof.hash())).to_array()
         } else {
-            // Dummy value indicating no proof
+            // Dummy value indicating no proof or that enough proofs were used already
             [0; ScalarBytes::FULL_BYTES]
         };
         chunks_scratch.push(encoded_chunk);
