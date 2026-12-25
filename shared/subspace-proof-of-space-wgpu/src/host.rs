@@ -1,12 +1,15 @@
 //! Host side: runs GPU proof generation and encodes records with subspace's KZG scheme, so a
 //! GPU-plotted sector reads back byte-for-byte the same as the CPU encoder.
 
+#[cfg(test)]
+mod tests;
+
 use ab_proof_of_space_gpu::GpuRecordsEncoderInstance;
 use std::ops::DerefMut;
 use std::simd::Simd;
 use subspace_core_primitives::ScalarBytes;
 use subspace_core_primitives::pieces::Record;
-use subspace_core_primitives::pos::PosSeed;
+use subspace_core_primitives::pos::{PosProof, PosSeed};
 use subspace_erasure_coding::ErasureCoding;
 use subspace_kzg::Scalar;
 
@@ -42,11 +45,10 @@ impl WgpuDevice {
             .map_err(|error| error.to_string())?;
         let proofs = proofs.proofs();
 
-        let source_record_chunks = record.to_vec();
         let parity_record_chunks = self
             .erasure_coding
             .extend(
-                &source_record_chunks
+                &record
                     .iter()
                     .map(|scalar_bytes| {
                         Scalar::try_from(scalar_bytes)
@@ -59,63 +61,12 @@ impl WgpuDevice {
             .map(<[u8; ScalarBytes::FULL_BYTES]>::from)
             .collect::<Vec<_>>();
 
-        let mut encoded_chunks_used = vec![false; Record::NUM_S_BUCKETS];
-        let mut chunks_scratch =
-            Vec::<[u8; ScalarBytes::FULL_BYTES]>::with_capacity(Record::NUM_S_BUCKETS);
-        for s_bucket in 0..Record::NUM_S_BUCKETS {
-            let record_chunk = if s_bucket % 2 == 0 {
-                &source_record_chunks[s_bucket / 2]
-            } else {
-                &parity_record_chunks[s_bucket / 2]
-            };
-
-            let proof_found = (proofs.found_proofs[s_bucket / u8::BITS as usize]
-                >> (s_bucket % u8::BITS as usize))
-                & 1
-                == 1;
-            let encoded_chunk = if proof_found {
-                (Simd::from(*record_chunk) ^ Simd::from(*proofs.proofs[s_bucket].hash())).to_array()
-            } else {
-                // Dummy value indicating no proof
-                [0; ScalarBytes::FULL_BYTES]
-            };
-            chunks_scratch.push(encoded_chunk);
-        }
-
-        let num_successfully_encoded_chunks = chunks_scratch
-            .drain(..)
-            .zip(encoded_chunks_used.iter_mut())
-            .filter_map(|(maybe_encoded_chunk, encoded_chunk_used)| {
-                if maybe_encoded_chunk == [0; ScalarBytes::FULL_BYTES] {
-                    None
-                } else {
-                    *encoded_chunk_used = true;
-                    Some(maybe_encoded_chunk)
-                }
-            })
-            .take(record.len())
-            .zip(record.iter_mut())
-            .map(|(input_chunk, output_chunk)| {
-                *output_chunk = input_chunk;
-            })
-            .count();
-
-        source_record_chunks
-            .iter()
-            .zip(&parity_record_chunks)
-            .flat_map(|(a, b)| [a, b])
-            .zip(encoded_chunks_used.iter())
-            .filter_map(|(record_chunk, encoded_chunk_used)| {
-                if *encoded_chunk_used {
-                    None
-                } else {
-                    Some(record_chunk)
-                }
-            })
-            .zip(record.iter_mut().skip(num_successfully_encoded_chunks))
-            .for_each(|(input_chunk, output_chunk)| {
-                *output_chunk = *input_chunk;
-            });
+        let encoded_chunks_used = encode_record(
+            record,
+            &parity_record_chunks,
+            &proofs.found_proofs,
+            &proofs.proofs,
+        );
 
         encoded_chunks_used_output
             .zip(&encoded_chunks_used)
@@ -123,4 +74,75 @@ impl WgpuDevice {
 
         Ok(())
     }
+}
+
+/// Encode record chunks with proofs created on the GPU and return which s-buckets were used.
+///
+/// If there are fewer proofs than record chunks, the rest of the record is filled with unencoded
+/// chunks of the first unused s-buckets, the same way as on the CPU.
+fn encode_record(
+    record: &mut Record,
+    parity_record_chunks: &[[u8; ScalarBytes::FULL_BYTES]],
+    found_proofs: &[u8; Record::NUM_S_BUCKETS / u8::BITS as usize],
+    proofs: &[PosProof; Record::NUM_S_BUCKETS],
+) -> Vec<bool> {
+    let source_record_chunks = record.to_vec();
+
+    let mut encoded_chunks_used = vec![false; Record::NUM_S_BUCKETS];
+    let mut chunks_scratch =
+        Vec::<[u8; ScalarBytes::FULL_BYTES]>::with_capacity(Record::NUM_S_BUCKETS);
+    for s_bucket in 0..Record::NUM_S_BUCKETS {
+        let record_chunk = if s_bucket % 2 == 0 {
+            &source_record_chunks[s_bucket / 2]
+        } else {
+            &parity_record_chunks[s_bucket / 2]
+        };
+
+        let proof_found =
+            (found_proofs[s_bucket / u8::BITS as usize] >> (s_bucket % u8::BITS as usize)) & 1 == 1;
+        let encoded_chunk = if proof_found {
+            (Simd::from(*record_chunk) ^ Simd::from(*proofs[s_bucket].hash())).to_array()
+        } else {
+            // Dummy value indicating no proof
+            [0; ScalarBytes::FULL_BYTES]
+        };
+        chunks_scratch.push(encoded_chunk);
+    }
+
+    let num_successfully_encoded_chunks = chunks_scratch
+        .drain(..)
+        .zip(encoded_chunks_used.iter_mut())
+        .filter_map(|(maybe_encoded_chunk, encoded_chunk_used)| {
+            if maybe_encoded_chunk == [0; ScalarBytes::FULL_BYTES] {
+                None
+            } else {
+                *encoded_chunk_used = true;
+                Some(maybe_encoded_chunk)
+            }
+        })
+        .take(record.len())
+        .zip(record.iter_mut())
+        .map(|(input_chunk, output_chunk)| {
+            *output_chunk = input_chunk;
+        })
+        .count();
+
+    source_record_chunks
+        .iter()
+        .zip(parity_record_chunks)
+        .flat_map(|(a, b)| [a, b])
+        .zip(encoded_chunks_used.iter())
+        .filter_map(|(record_chunk, encoded_chunk_used)| {
+            if *encoded_chunk_used {
+                None
+            } else {
+                Some(record_chunk)
+            }
+        })
+        .zip(record.iter_mut().skip(num_successfully_encoded_chunks))
+        .for_each(|(input_chunk, output_chunk)| {
+            *output_chunk = *input_chunk;
+        });
+
+    encoded_chunks_used
 }
