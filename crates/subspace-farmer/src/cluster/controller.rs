@@ -16,6 +16,7 @@ use crate::cluster::nats_client::{
 };
 use crate::farm::{PieceCacheId, PieceCacheOffset};
 use crate::farmer_cache::FarmerCache;
+use crate::farmer_piece_getter::PIECE_SOURCES_LOG_INTERVAL;
 use crate::node_client::NodeClient;
 use anyhow::anyhow;
 use async_nats::HeaderValue;
@@ -30,6 +31,7 @@ use rand::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use subspace_core_primitives::pieces::{Piece, PieceIndex};
 use subspace_core_primitives::segments::{SegmentHeader, SegmentIndex};
@@ -37,7 +39,7 @@ use subspace_data_retrieval::piece_getter::PieceGetter;
 use subspace_rpc_primitives::{
     FarmerAppInfo, RewardSignatureResponse, RewardSigningInfo, SlotInfo, SolutionResponse,
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 /// Special "cache group" that all controllers subscribe to and that can be used to query any cache
 /// group. The cache group for each query is chosen at random.
@@ -195,16 +197,107 @@ impl GenericStreamRequest for ClusterControllerPiecesRequest {
     type Response = (PieceIndex, Piece);
 }
 
+/// Snapshot of where pieces requested through [`ClusterPieceGetter`] come from
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct ClusterPieceGetterStats {
+    /// Pieces currently waiting to be retrieved
+    pub waiting: usize,
+    /// Pieces successfully retrieved from NATS piece cache since start
+    pub cache_hits: usize,
+    /// Pieces forwarded to controller since start
+    pub forwarded: usize,
+    /// Pieces forwarded to controller that were not found since start
+    pub not_found: usize,
+}
+
+#[derive(Debug, Default)]
+struct ClusterPieceGetterCounters {
+    waiting: AtomicUsize,
+    cache_hits: AtomicUsize,
+    forwarded: AtomicUsize,
+    not_found: AtomicUsize,
+}
+
+impl ClusterPieceGetterCounters {
+    fn start_waiting(&self, count: usize) -> WaitingGuard<'_> {
+        self.waiting.fetch_add(count, Ordering::Relaxed);
+        WaitingGuard {
+            waiting: &self.waiting,
+            remaining: AtomicUsize::new(count),
+        }
+    }
+
+    fn add_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_forwarded(&self, count: usize) {
+        self.forwarded.fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn add_not_found(&self, count: usize) {
+        self.not_found.fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ClusterPieceGetterStats {
+        ClusterPieceGetterStats {
+            waiting: self.waiting.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            forwarded: self.forwarded.load(Ordering::Relaxed),
+            not_found: self.not_found.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Decrements the waiting counter for pieces that are no longer waiting, including all remaining
+/// pieces on drop, so that cancelled requests are not counted as waiting forever
+struct WaitingGuard<'a> {
+    waiting: &'a AtomicUsize,
+    remaining: AtomicUsize,
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.waiting
+            .fetch_sub(self.remaining.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+impl WaitingGuard<'_> {
+    fn finish_one(&self) {
+        let mut remaining = self.remaining.load(Ordering::Relaxed);
+        while remaining > 0 {
+            match self.remaining.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(current) => {
+                    remaining = current;
+                }
+            }
+        }
+    }
+}
+
 /// Cluster piece getter
 #[derive(Debug, Clone)]
 pub struct ClusterPieceGetter {
     nats_client: NatsClient,
     cache_group: String,
+    stats: Arc<ClusterPieceGetterCounters>,
 }
 
 #[async_trait]
 impl PieceGetter for ClusterPieceGetter {
     async fn get_piece(&self, piece_index: PieceIndex) -> anyhow::Result<Option<Piece>> {
+        let _waiting = self.stats.start_waiting(1);
+
         if let Some((piece_cache_id, piece_cache_offset)) = self
             .nats_client
             .request(
@@ -241,6 +334,7 @@ impl PieceGetter for ClusterPieceGetter {
                             "Retrieved piece from cache successfully"
                         );
 
+                        self.stats.add_cache_hit();
                         return Ok(Some(piece));
                     } else {
                         trace!(
@@ -273,10 +367,18 @@ impl PieceGetter for ClusterPieceGetter {
             trace!(%piece_index, "Piece not found in cache");
         }
 
-        Ok(self
+        self.stats.add_forwarded(1);
+
+        let result = self
             .nats_client
             .request(&ClusterControllerPieceRequest { piece_index }, None)
-            .await?)
+            .await
+            .map_err(anyhow::Error::from);
+        if !matches!(result, Ok(Some(_))) {
+            self.stats.add_not_found(1);
+        }
+
+        result
     }
 
     async fn get_pieces<'a>(
@@ -285,6 +387,7 @@ impl PieceGetter for ClusterPieceGetter {
     ) -> anyhow::Result<
         Box<dyn Stream<Item = (PieceIndex, anyhow::Result<Option<Piece>>)> + Send + Unpin + 'a>,
     > {
+        let waiting = self.stats.start_waiting(piece_indices.len());
         let (tx, mut rx) = mpsc::unbounded();
 
         let piece_indices_to_get =
@@ -313,6 +416,8 @@ impl PieceGetter for ClusterPieceGetter {
 
         let fut = async move {
             let tx = &tx;
+            let stats = &self.stats;
+            let waiting = &waiting;
 
             cached_pieces_by_cache_id
                 .into_iter()
@@ -350,11 +455,14 @@ impl PieceGetter for ClusterPieceGetter {
                             };
 
                             if let Some((piece_index, piece)) = maybe_piece {
-                                piece_indices_to_get.lock().remove(&piece_index);
+                                if piece_indices_to_get.lock().remove(&piece_index) {
+                                    stats.add_cache_hit();
+                                    waiting.finish_one();
 
-                                tx.unbounded_send((piece_index, Ok(Some(piece)))).expect(
-                                    "This future isn't polled after receiver is dropped; qed",
-                                );
+                                    tx.unbounded_send((piece_index, Ok(Some(piece)))).expect(
+                                        "This future isn't polled after receiver is dropped; qed",
+                                    );
+                                }
                             } else {
                                 warn!(
                                     %piece_cache_id,
@@ -375,6 +483,8 @@ impl PieceGetter for ClusterPieceGetter {
                 return;
             }
 
+            stats.add_forwarded(piece_indices_to_get.len());
+
             let mut pieces_from_controller = match self
                 .nats_client
                 .stream_request(
@@ -389,7 +499,10 @@ impl PieceGetter for ClusterPieceGetter {
                 Err(error) => {
                     error!(%error, "Failed to get pieces from controller");
 
+                    stats.add_not_found(piece_indices_to_get.len());
+
                     for piece_index in piece_indices_to_get {
+                        waiting.finish_one();
                         tx.unbounded_send((
                             piece_index,
                             Err(anyhow::anyhow!("Failed to get piece from controller")),
@@ -401,12 +514,17 @@ impl PieceGetter for ClusterPieceGetter {
             };
 
             while let Some((piece_index, piece)) = pieces_from_controller.next().await {
-                piece_indices_to_get.remove(&piece_index);
-                tx.unbounded_send((piece_index, Ok(Some(piece))))
-                    .expect("This future isn't polled after receiver is dropped; qed");
+                if piece_indices_to_get.remove(&piece_index) {
+                    waiting.finish_one();
+                    tx.unbounded_send((piece_index, Ok(Some(piece))))
+                        .expect("This future isn't polled after receiver is dropped; qed");
+                }
             }
 
+            stats.add_not_found(piece_indices_to_get.len());
+
             for piece_index in piece_indices_to_get {
+                waiting.finish_one();
                 tx.unbounded_send((piece_index, Err(anyhow::anyhow!("Failed to get piece"))))
                     .expect("This future isn't polled after receiver is dropped; qed");
             }
@@ -437,7 +555,52 @@ impl ClusterPieceGetter {
         Self {
             nats_client,
             cache_group: cache_group.unwrap_or_else(|| GLOBAL_CACHE_GROUP.to_string()),
+            stats: Arc::new(ClusterPieceGetterCounters::default()),
         }
+    }
+
+    /// Statistics about where requested pieces come from
+    pub fn stats(&self) -> ClusterPieceGetterStats {
+        self.stats.snapshot()
+    }
+}
+
+/// Formats incremental piece source counts for plotter-side log messages
+pub fn format_cluster_piece_sources_delta(
+    previous: ClusterPieceGetterStats,
+    stats: ClusterPieceGetterStats,
+) -> String {
+    format!(
+        "NATS cache: {}, forwarded to controller: {}, not found: {}",
+        stats.cache_hits.saturating_sub(previous.cache_hits),
+        stats.forwarded.saturating_sub(previous.forwarded),
+        stats.not_found.saturating_sub(previous.not_found),
+    )
+}
+
+/// Periodically logs where pieces requested through [`ClusterPieceGetter`] come from, while there
+/// is activity. `prefix` is used as the start of each log message so different piece getters can be
+/// distinguished during post-processing.
+pub async fn log_cluster_piece_sources(prefix: &str, stats: impl Fn() -> ClusterPieceGetterStats) {
+    let mut previous = stats();
+
+    loop {
+        tokio::time::sleep(PIECE_SOURCES_LOG_INTERVAL).await;
+
+        let stats = stats();
+        if stats.waiting == 0 && stats == previous {
+            continue;
+        }
+
+        info!("{}, waiting now: {}", prefix, stats.waiting);
+        info!(
+            "{}, obtained in last {}s: {}",
+            prefix,
+            PIECE_SOURCES_LOG_INTERVAL.as_secs(),
+            format_cluster_piece_sources_delta(previous, stats),
+        );
+
+        previous = stats;
     }
 }
 
@@ -1023,4 +1186,39 @@ where
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_piece_getter_stats() {
+        let counters = ClusterPieceGetterCounters::default();
+        let waiting = counters.start_waiting(3);
+
+        assert_eq!(counters.snapshot().waiting, 3);
+        waiting.finish_one();
+        assert_eq!(counters.snapshot().waiting, 2);
+
+        counters.add_cache_hit();
+        counters.add_forwarded(2);
+        counters.add_not_found(1);
+        drop(waiting);
+
+        let stats = counters.snapshot();
+        assert_eq!(
+            stats,
+            ClusterPieceGetterStats {
+                waiting: 0,
+                cache_hits: 1,
+                forwarded: 2,
+                not_found: 1,
+            }
+        );
+        assert_eq!(
+            format_cluster_piece_sources_delta(ClusterPieceGetterStats::default(), stats),
+            "NATS cache: 1, forwarded to controller: 2, not found: 1"
+        );
+    }
 }

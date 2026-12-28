@@ -16,15 +16,19 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use subspace_core_primitives::pieces::{Piece, PieceIndex};
 use subspace_data_retrieval::piece_getter::PieceGetter;
 use subspace_networking::utils::multihash::ToMultihash;
 use subspace_networking::utils::piece_provider::{PieceProvider, PieceValidator};
-use tracing::{debug, error, trace};
+use tracing::{debug, error, info, trace};
 
 pub mod piece_validator;
 
 const MAX_RANDOM_WALK_ROUNDS: usize = 15;
+
+/// Interval for logging where pieces requested through piece getters come from
+pub const PIECE_SOURCES_LOG_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Retry policy for getting pieces from DSN cache
 #[derive(Debug)]
@@ -135,6 +139,69 @@ impl Stats {
             not_found: self.not_found.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Periodically logs where pieces obtained through a piece getter come from, while there is
+/// activity. `prefix` is used as the start of each log message so different piece getters can be
+/// distinguished during post-processing.
+pub async fn log_piece_sources(prefix: &str, stats: impl Fn() -> FarmerPieceGetterStats) {
+    let mut previous = stats();
+
+    loop {
+        tokio::time::sleep(PIECE_SOURCES_LOG_INTERVAL).await;
+
+        let stats = stats();
+        if stats.waiting == PieceSourceCounts::default() && stats == previous {
+            continue;
+        }
+
+        let obtained = PieceSourceCounts {
+            farmer_caches: stats
+                .obtained
+                .farmer_caches
+                .saturating_sub(previous.obtained.farmer_caches),
+            dsn_cache: stats
+                .obtained
+                .dsn_cache
+                .saturating_sub(previous.obtained.dsn_cache),
+            node: stats.obtained.node.saturating_sub(previous.obtained.node),
+            plots: stats.obtained.plots.saturating_sub(previous.obtained.plots),
+            dsn_archive: stats
+                .obtained
+                .dsn_archive
+                .saturating_sub(previous.obtained.dsn_archive),
+        };
+        info!(
+            "{}, waiting now: {}",
+            prefix,
+            format_piece_source_counts(&stats.waiting),
+        );
+        info!(
+            "{}, obtained in last {}s: {}, not found: {}",
+            prefix,
+            PIECE_SOURCES_LOG_INTERVAL.as_secs(),
+            format_piece_source_counts(&obtained),
+            stats.not_found.saturating_sub(previous.not_found),
+        );
+
+        previous = stats;
+    }
+}
+
+/// Formats [`PieceSourceCounts`] for log messages
+pub fn format_piece_source_counts(counts: &PieceSourceCounts) -> String {
+    let PieceSourceCounts {
+        farmer_caches,
+        dsn_cache,
+        node,
+        plots,
+        dsn_archive,
+    } = counts;
+
+    format!(
+        "farmer caches: {farmer_caches}, DSN cache: {dsn_cache}, node: {node}, plots: {plots}, \
+        DSN archive: {dsn_archive}"
+    )
 }
 
 struct Inner<FarmIndex, PV, NC> {
@@ -654,5 +721,26 @@ impl<FarmIndex, PV, NC> WeakFarmerPieceGetter<FarmIndex, PV, NC> {
         Some(FarmerPieceGetter {
             inner: self.inner.upgrade()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_piece_source_counts() {
+        let counts = PieceSourceCounts {
+            farmer_caches: 1,
+            dsn_cache: 2,
+            node: 3,
+            plots: 4,
+            dsn_archive: 5,
+        };
+
+        assert_eq!(
+            super::format_piece_source_counts(&counts),
+            "farmer caches: 1, DSN cache: 2, node: 3, plots: 4, DSN archive: 5"
+        );
     }
 }
