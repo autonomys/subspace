@@ -22,7 +22,9 @@ use subspace_farmer::cluster::nats_client::NatsClient;
 use subspace_farmer::farm::plotted_pieces::PlottedPieces;
 use subspace_farmer::farmer_cache::{FarmerCache, FarmerCaches};
 use subspace_farmer::farmer_piece_getter::piece_validator::SegmentCommitmentPieceValidator;
-use subspace_farmer::farmer_piece_getter::{DsnCacheRetryPolicy, FarmerPieceGetter};
+use subspace_farmer::farmer_piece_getter::{
+    DsnCacheRetryPolicy, FarmerPieceGetter, log_piece_sources,
+};
 use subspace_farmer::node_client::NodeClient;
 use subspace_farmer::node_client::caching_proxy_node_client::CachingProxyNodeClient;
 use subspace_farmer::node_client::rpc_node_client::RpcNodeClient;
@@ -202,9 +204,13 @@ pub(super) async fn controller(
                 },
             );
 
-            let fut = farmer_cache_worker
-                .run(piece_getter)
-                .instrument(info_span!("", %cache_group));
+            let fut = async move {
+                select! {
+                    _ = farmer_cache_worker.run(piece_getter.clone()).fuse() => {}
+                    _ = log_piece_sources("Piece cache sources", || piece_getter.stats()).fuse() => {}
+                }
+            }
+            .instrument(info_span!("", %cache_group));
 
             async move {
                 let fut =
@@ -271,6 +277,11 @@ pub(super) async fn controller(
             .map_err(|error| anyhow!("Controller service failed: {error}"))
     };
 
+    let plotting_sources_log_fut =
+        log_piece_sources("Piece plotting sources (controller)", move || {
+            piece_getter.stats()
+        });
+
     let farms_fut = run_future_in_dedicated_thread(
         {
             let nats_client = nats_client.clone();
@@ -336,6 +347,7 @@ pub(super) async fn controller(
         let caches_fut = pin!(caches_fut);
         let farmer_cache_workers_fut = pin!(farmer_cache_workers_fut);
         let controller_service_fut = pin!(controller_service_fut);
+        let plotting_sources_log_fut = pin!(plotting_sources_log_fut);
 
         select! {
             // Networking future
@@ -362,6 +374,9 @@ pub(super) async fn controller(
             result = controller_service_fut.fuse() => {
                 result?;
             },
+
+            // Piece plotting sources log future
+            _ = plotting_sources_log_fut.fuse() => {},
         }
 
         drop(tmp_directory);

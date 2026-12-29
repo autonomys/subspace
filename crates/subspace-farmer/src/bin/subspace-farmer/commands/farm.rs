@@ -26,7 +26,9 @@ use subspace_farmer::farm::plotted_pieces::PlottedPieces;
 use subspace_farmer::farm::{PlottedSectors, SectorPlottingDetails, SectorUpdate};
 use subspace_farmer::farmer_cache::{FarmerCache, FarmerCaches};
 use subspace_farmer::farmer_piece_getter::piece_validator::SegmentCommitmentPieceValidator;
-use subspace_farmer::farmer_piece_getter::{DsnCacheRetryPolicy, FarmerPieceGetter};
+use subspace_farmer::farmer_piece_getter::{
+    DsnCacheRetryPolicy, FarmerPieceGetter, log_piece_sources,
+};
 use subspace_farmer::node_client::NodeClient;
 use subspace_farmer::node_client::caching_proxy_node_client::CachingProxyNodeClient;
 use subspace_farmer::node_client::rpc_node_client::RpcNodeClient;
@@ -417,20 +419,31 @@ where
         )),
     );
 
+    let dsn_cache_retry_policy = || DsnCacheRetryPolicy {
+        max_retries: PIECE_GETTER_MAX_RETRIES,
+        backoff: ExponentialBuilder::default()
+            .with_factor(1.75)
+            .with_min_delay(GET_PIECE_INITIAL_INTERVAL)
+            .with_max_delay(GET_PIECE_MAX_INTERVAL)
+            // Try until we get a valid piece
+            .without_max_times(),
+    };
+
     let piece_getter = FarmerPieceGetter::new(
+        piece_provider.clone(),
+        farmer_caches.clone(),
+        node_client.clone(),
+        Arc::clone(&plotted_pieces),
+        dsn_cache_retry_policy(),
+    );
+    // Separate piece getter for plotters so their piece source statistics are tracked separately
+    // from piece cache worker
+    let plotting_piece_getter = FarmerPieceGetter::new(
         piece_provider,
         farmer_caches,
         node_client.clone(),
         Arc::clone(&plotted_pieces),
-        DsnCacheRetryPolicy {
-            max_retries: PIECE_GETTER_MAX_RETRIES,
-            backoff: ExponentialBuilder::default()
-                .with_factor(1.75)
-                .with_min_delay(GET_PIECE_INITIAL_INTERVAL)
-                .with_max_delay(GET_PIECE_MAX_INTERVAL)
-                // Try until we get a valid piece
-                .without_max_times(),
-        },
+        dsn_cache_retry_policy(),
     );
 
     let farmer_cache_worker_fut = run_future_in_dedicated_thread(
@@ -473,7 +486,7 @@ where
     {
         let maybe_wgpu_plotter = init_wgpu_plotter(
             wgpu_plotting_options,
-            piece_getter.clone(),
+            plotting_piece_getter.clone(),
             Arc::clone(&global_mutex),
             kzg.clone(),
             erasure_coding.clone(),
@@ -489,7 +502,7 @@ where
         let cpu_sector_encoding_concurrency = cpu_plotting_options.cpu_sector_encoding_concurrency;
         let maybe_cpu_plotter = init_cpu_plotter::<_, PosTable>(
             cpu_plotting_options,
-            piece_getter.clone(),
+            plotting_piece_getter.clone(),
             Arc::clone(&global_mutex),
             kzg.clone(),
             erasure_coding.clone(),
@@ -784,14 +797,20 @@ where
         "farmer-networking".to_string(),
     )?;
 
+    let plotting_sources_log_fut = log_piece_sources("Piece plotting sources", move || {
+        plotting_piece_getter.stats()
+    });
+
     // This defines order in which things are dropped
     let networking_fut = networking_fut;
     let farm_fut = farm_fut;
     let farmer_cache_worker_fut = farmer_cache_worker_fut;
+    let plotting_sources_log_fut = plotting_sources_log_fut;
 
     let networking_fut = pin!(networking_fut);
     let farm_fut = pin!(farm_fut);
     let farmer_cache_worker_fut = pin!(farmer_cache_worker_fut);
+    let plotting_sources_log_fut = pin!(plotting_sources_log_fut);
 
     select! {
         // Signal future
@@ -808,6 +827,9 @@ where
 
         // Piece cache worker future
         Ok(()) | Err(oneshot::Canceled) = farmer_cache_worker_fut.fuse() => {},
+
+        // Piece plotting sources log future
+        _ = plotting_sources_log_fut.fuse() => {},
     }
 
     anyhow::Ok(())

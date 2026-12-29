@@ -3,16 +3,18 @@ use crate::commands::shared::wgpu::{WgpuPlottingOptions, init_wgpu_plotter};
 use anyhow::anyhow;
 use async_lock::{Mutex as AsyncMutex, Semaphore};
 use clap::Parser;
+use futures::{FutureExt, select};
 use prometheus_client::registry::Registry;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use subspace_core_primitives::pieces::Record;
 use subspace_data_retrieval::piece_getter::PieceGetter;
 use subspace_erasure_coding::ErasureCoding;
-use subspace_farmer::cluster::controller::ClusterPieceGetter;
+use subspace_farmer::cluster::controller::{ClusterPieceGetter, log_cluster_piece_sources};
 use subspace_farmer::cluster::nats_client::NatsClient;
 use subspace_farmer::cluster::plotter::plotter_service;
 use subspace_farmer::plotter::Plotter;
@@ -23,9 +25,10 @@ use subspace_farmer::utils::{
 };
 use subspace_kzg::Kzg;
 use subspace_proof_of_space::Table;
-use tracing::info;
+use tracing::{Instrument, info, info_span};
 
 const PLOTTING_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+static PLOTTER_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Parser)]
 struct CpuPlottingOptions {
@@ -116,7 +119,9 @@ where
             .expect("Not zero; qed"),
     )
     .map_err(|error| anyhow!("Failed to instantiate erasure coding: {error}"))?;
+    let plotter_id = PLOTTER_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let piece_getter = ClusterPieceGetter::new(nats_client.clone(), cache_group);
+    let piece_getter_for_logging = piece_getter.clone();
 
     let global_mutex = Arc::default();
 
@@ -158,11 +163,23 @@ where
     }
     let plotter = Arc::new(PoolPlotter::new(plotters, PLOTTING_RETRY_INTERVAL));
 
-    Ok(Box::pin(async move {
-        plotter_service(&nats_client, &plotter)
-            .await
-            .map_err(|error| anyhow!("Plotter service failed: {error}"))
-    }))
+    Ok(Box::pin(
+        async move {
+            let log_fut = log_cluster_piece_sources("Piece plotting sources", move || {
+                piece_getter_for_logging.stats()
+            });
+
+            select! {
+                result = plotter_service(&nats_client, &plotter).fuse() => {
+                    result.map_err(|error| anyhow!("Plotter service failed: {error}"))
+                }
+                _ = log_fut.fuse() => {
+                    Ok(())
+                }
+            }
+        }
+        .instrument(info_span!("", %plotter_id)),
+    ))
 }
 
 #[allow(clippy::type_complexity)]
