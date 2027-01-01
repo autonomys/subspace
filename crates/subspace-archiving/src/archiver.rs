@@ -521,7 +521,7 @@ impl Archiver {
                     }
                 };
 
-                if spill_over > inner_bytes_size {
+                if spill_over >= inner_bytes_size {
                     self.buffer.push_front(segment_item);
                     segment_size -= segment_item_encoded_size;
                     break;
