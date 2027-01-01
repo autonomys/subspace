@@ -483,8 +483,21 @@ fn invalid_usage() {
 // encoded segment) and ensure they still test those edge cases in case you have to decrease piece
 // size in the future.
 
+/// Size of the block that leaves exactly `space_left` bytes in the first segment
+fn first_block_size(space_left: usize) -> usize {
+    RecordedHistorySegment::SIZE
+        // Segment enum variant
+        - 1
+        // Block segment item enum variant
+        - 1
+        // This is a rough number (a bit fewer bytes will be included in practice), but it is
+        // close enough and practically will always result in the same compact length.
+        - Compact::compact_len(&(RecordedHistorySegment::SIZE as u32))
+        - space_left
+}
+
 #[test]
-fn one_byte_smaller_segment() {
+fn almost_full_segment() {
     let kzg = Kzg::new();
     let erasure_coding = ErasureCoding::new(
         NonZeroUsize::new(Record::NUM_S_BUCKETS.next_power_of_two().ilog2() as usize)
@@ -492,42 +505,74 @@ fn one_byte_smaller_segment() {
     )
     .unwrap();
 
-    // Carefully compute the block size such that there is just 2 bytes left to fill the segment,
-    // but this should already produce archived segment since just enum variant and smallest compact
-    // vector length encoding will take 2 bytes to encode, thus it will be impossible to slice
-    // internal bytes of the segment item anyway
-    let block_size = RecordedHistorySegment::SIZE
-        // Segment enum variant
-        - 1
-        - 1
-        // This is a rough number (a bit fewer bytes will be included in practice), but it is
-        // close enough and practically will always result in the same compact length.
-        - Compact::compact_len(&(RecordedHistorySegment::SIZE as u32))
-        // We leave two bytes at the end intentionally
-        - 2;
-    assert_eq!(
-        Archiver::new(kzg.clone(), erasure_coding.clone())
-            .add_block(vec![0u8; block_size], BlockObjectMapping::default(), true)
-            .archived_segments
-            .len(),
-        1
-    );
-    // Cutting just one byte more is not sufficient to produce a segment, this is a protection
-    // against code regressions
-    assert!(
-        Archiver::new(kzg, erasure_coding)
+    // Segment item header of the next block may take 5 bytes, so the segment is produced right away
+    // with less space than that left, without waiting for the next block
+    for space_left in [1, 2, 3, 4] {
+        let archived_segments = Archiver::new(kzg.clone(), erasure_coding.clone())
             .add_block(
-                vec![0u8; block_size - 1],
+                vec![0u8; first_block_size(space_left)],
                 BlockObjectMapping::default(),
-                true
+                false,
+            )
+            .archived_segments;
+
+        assert_eq!(archived_segments.len(), 1, "Space left {space_left}");
+        assert_eq!(
+            archived_segments[0].segment_header.last_archived_block(),
+            LastArchivedBlock {
+                number: 0,
+                archived_progress: ArchivedBlockProgress::Complete,
+            },
+            "Space left {space_left}"
+        );
+    }
+
+    // One more byte left is not sufficient to produce a segment, this is a protection against code
+    // regressions
+    let mut archiver = Archiver::new(kzg, erasure_coding);
+    assert!(
+        archiver
+            .add_block(
+                vec![0u8; first_block_size(5)],
+                BlockObjectMapping::default(),
+                true,
             )
             .archived_segments
             .is_empty()
     );
+
+    // The next block with the largest segment item header still starts in the same segment, even
+    // though none of its bytes fit
+    let block_outcome = archiver.add_block(
+        vec![0u8; 16 * 1024],
+        BlockObjectMapping::V0 {
+            objects: vec![BlockObject {
+                hash: Blake3Hash::default(),
+                offset: 0,
+            }],
+        },
+        true,
+    );
+    let archived_segments = block_outcome.archived_segments;
+    let object_mapping = block_outcome.object_mapping;
+    assert_eq!(archived_segments.len(), 1);
+    assert_eq!(
+        archived_segments[0].segment_header.last_archived_block(),
+        LastArchivedBlock {
+            number: 1,
+            archived_progress: ArchivedBlockProgress::Partial(0),
+        }
+    );
+    // Object at the beginning of the block is in the next segment already
+    assert_eq!(object_mapping.len(), 1);
+    assert_eq!(
+        object_mapping[0].piece_index.segment_index(),
+        archived_segments[0].segment_header.segment_index() + SegmentIndex::ONE,
+    );
 }
 
 #[test]
-fn spill_over_edge_case() {
+fn block_after_almost_full_segment() {
     let kzg = Kzg::new();
     let erasure_coding = ErasureCoding::new(
         NonZeroUsize::new(Record::NUM_S_BUCKETS.next_power_of_two().ilog2() as usize)
@@ -536,31 +581,26 @@ fn spill_over_edge_case() {
     .unwrap();
     let mut archiver = Archiver::new(kzg, erasure_coding);
 
-    // Carefully compute the block size such that there is just 2 bytes left to fill the segment,
-    // but this should already produce archived segment since just enum variant and smallest compact
-    // vector length encoding will take 2 bytes to encode, thus it will be impossible to slice
-    // internal bytes of the segment item anyway
-    let block_size = RecordedHistorySegment::SIZE
-        // Segment enum variant
-        - 1
-        // Block continuation segment item enum variant
-        - 1
-        // This is a rough number (a bit fewer bytes will be included in practice), but it is
-        // close enough and practically will always result in the same compact length.
-        - Compact::compact_len(&(RecordedHistorySegment::SIZE as u32))
-        // We leave three bytes at the end intentionally
-        - 3;
-    assert!(
-        archiver
-            .add_block(vec![0u8; block_size], BlockObjectMapping::default(), true)
-            .archived_segments
-            .is_empty()
+    let block_outcome = archiver.add_block(
+        vec![0u8; first_block_size(3)],
+        BlockObjectMapping::V0 {
+            objects: vec![BlockObject {
+                hash: Blake3Hash::default(),
+                offset: 0,
+            }],
+        },
+        true,
+    );
+    let archived_segments = block_outcome.archived_segments;
+    let object_mapping = block_outcome.object_mapping;
+    assert_eq!(archived_segments.len(), 1);
+    assert_eq!(object_mapping.len(), 1);
+    assert_eq!(
+        object_mapping[0].piece_index.segment_index(),
+        archived_segments[0].segment_header.segment_index(),
     );
 
-    // Here we add one more block with internal length that takes 4 bytes in compact length
-    // encoding + one more for enum variant, this should result in new segment being created, but
-    // the very first segment item will not include newly added block because it would result in
-    // subtracting with overflow when trying to slice internal bytes of the segment item
+    // The next block is fully in the next segment
     let block_outcome = archiver.add_block(
         vec![0u8; RecordedHistorySegment::SIZE],
         BlockObjectMapping::V0 {
@@ -573,13 +613,11 @@ fn spill_over_edge_case() {
     );
     let archived_segments = block_outcome.archived_segments;
     let object_mapping = block_outcome.object_mapping;
-    assert_eq!(archived_segments.len(), 2);
-
-    // If spill over actually happened, we'll not find object mapping in the first segment
+    assert_eq!(archived_segments.len(), 1);
     assert_eq!(object_mapping.len(), 1);
     assert_eq!(
         object_mapping[0].piece_index.segment_index(),
-        archived_segments[1].segment_header.segment_index(),
+        archived_segments[0].segment_header.segment_index(),
     );
 }
 

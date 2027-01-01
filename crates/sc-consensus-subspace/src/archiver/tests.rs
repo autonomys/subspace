@@ -1,12 +1,18 @@
 use crate::archiver::{CreateObjectMappings, SegmentHeadersStore};
+use parity_scale_codec::Encode;
 use parking_lot::RwLock;
 use sc_client_api::AuxStore;
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use subspace_archiving::archiver::{Archiver, Segment, SegmentItem};
+use subspace_core_primitives::objects::BlockObjectMapping;
+use subspace_core_primitives::pieces::Record;
 use subspace_core_primitives::segments::{
-    ArchivedBlockProgress, LastArchivedBlock, SegmentHeader, SegmentIndex,
+    ArchivedBlockProgress, LastArchivedBlock, RecordedHistorySegment, SegmentHeader, SegmentIndex,
 };
+use subspace_erasure_coding::ErasureCoding;
+use subspace_kzg::Kzg;
 
 struct MemAuxStore {
     store: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
@@ -178,4 +184,129 @@ fn object_mappings_are_never_created_for_genesis() {
         assert!(create_object_mappings.is_enabled_for_block(1));
     }
     assert!(!CreateObjectMappings::No.is_enabled_for_block(1));
+}
+
+/// Archives blocks the same way archiver task does, where segment 1 has `space_left` bytes left
+/// before block 2 of `block_2_size` bytes is added.
+///
+/// Returns store with all segment headers, produced segment headers and indices of segment headers
+/// that inherents contained with corresponding block numbers.
+fn produce_and_include_segment_headers(
+    space_left: usize,
+    block_2_size: usize,
+    confirmation_depth_k: u32,
+) -> (
+    SegmentHeadersStore<MemAuxStore>,
+    Vec<SegmentHeader>,
+    Vec<(u32, SegmentIndex)>,
+) {
+    let store =
+        SegmentHeadersStore::new(Arc::new(MemAuxStore::new()), confirmation_depth_k).unwrap();
+    let erasure_coding = ErasureCoding::new(
+        NonZeroUsize::new(Record::NUM_S_BUCKETS.next_power_of_two().ilog2() as usize)
+            .expect("Not zero; qed"),
+    )
+    .unwrap();
+    let mut archiver = Archiver::new(Kzg::new(), erasure_coding);
+    let mut archive_block = |bytes: Vec<u8>| {
+        let segment_headers = archiver
+            .add_block(bytes, BlockObjectMapping::default(), false)
+            .archived_segments
+            .into_iter()
+            .map(|archived_segment| archived_segment.segment_header)
+            .collect::<Vec<_>>();
+        store.add_segment_headers(&segment_headers).unwrap();
+        segment_headers
+    };
+
+    // Genesis block is archived during archiver initialization, it spills over into segment 1
+    let genesis_block_size = RecordedHistorySegment::SIZE + 100_000;
+    let mut produced = archive_block(vec![0; genesis_block_size]);
+    let genesis_block_remainder = genesis_block_size
+        - produced[0]
+            .last_archived_block()
+            .partial_archived()
+            .unwrap() as usize;
+    // Segment item enum variant and compact bytes length, which is 4 bytes for a block of this size
+    let block_1_item_overhead = 1 + 4;
+    let block_1_size = RecordedHistorySegment::SIZE
+        - Segment::default().encoded_size()
+        - SegmentItem::ParentSegmentHeader(produced[0]).encoded_size()
+        - SegmentItem::BlockContinuation {
+            bytes: vec![0; genesis_block_remainder],
+            object_mapping: BlockObjectMapping::default(),
+        }
+        .encoded_size()
+        - block_1_item_overhead
+        - space_left;
+
+    let mut included = Vec::new();
+    for importing_block_number in 1..=confirmation_depth_k + 4 {
+        // Inherents are created and checked before archiver is notified about the block
+        included.extend(
+            store
+                .segment_headers_for_block(importing_block_number)
+                .into_iter()
+                .map(|segment_header| (importing_block_number, segment_header.segment_index())),
+        );
+
+        let block = match importing_block_number.checked_sub(confirmation_depth_k) {
+            Some(1) => vec![1; block_1_size],
+            Some(2) => vec![2; block_2_size],
+            // Fills segment 2
+            Some(3) => vec![3; RecordedHistorySegment::SIZE],
+            _ => {
+                continue;
+            }
+        };
+        produced.extend(archive_block(block));
+    }
+
+    (store, produced, included)
+}
+
+fn assert_all_segment_headers_included(space_left: usize, block_2_size: usize) {
+    let confirmation_depth_k = 100;
+    let (store, produced, included) =
+        produce_and_include_segment_headers(space_left, block_2_size, confirmation_depth_k);
+
+    assert_eq!(produced.len(), 3);
+    assert_eq!(
+        included
+            .iter()
+            .map(|(_block_number, segment_index)| *segment_index)
+            .collect::<Vec<_>>(),
+        produced
+            .iter()
+            .map(|segment_header| segment_header.segment_index())
+            .collect::<Vec<_>>(),
+        "Included: {included:?}, produced: {produced:?}"
+    );
+
+    // Node that syncs from DSN has all segment headers in advance and must expect them in the same
+    // blocks
+    let expected_during_sync = (1..=confirmation_depth_k + 4)
+        .flat_map(|block_number| {
+            store
+                .segment_headers_for_block(block_number)
+                .into_iter()
+                .map(move |segment_header| (block_number, segment_header.segment_index()))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expected_during_sync, included);
+}
+
+#[test]
+fn segment_header_included_with_3_bytes_left_in_segment() {
+    assert_all_segment_headers_included(3, 16 * 1024);
+}
+
+#[test]
+fn segment_header_included_with_4_bytes_left_in_segment() {
+    assert_all_segment_headers_included(4, 16 * 1024);
+}
+
+#[test]
+fn segment_header_included_with_5_bytes_left_in_segment() {
+    assert_all_segment_headers_included(5, 16 * 1024);
 }

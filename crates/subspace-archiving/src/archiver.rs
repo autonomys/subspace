@@ -38,9 +38,18 @@ const INITIAL_LAST_ARCHIVED_BLOCK: LastArchivedBlock = LastArchivedBlock {
 
 /// Segment is complete once its encoded size reaches this threshold.
 ///
-/// `-2` because even the smallest segment item will take 2 bytes to encode, so it makes sense to
-/// stop earlier here.
-const SEGMENT_SIZE_THRESHOLD: usize = RecordedHistorySegment::SIZE - 2;
+/// `-4` because segment item header of a block takes up to 5 bytes: 1 byte for enum variant and up
+/// to 4 bytes for compact encoding of the length (of any block smaller than 1 GiB). With less space
+/// left the next block might not fit at all, in which case the segment would only be produced
+/// together with a block that is not a part of it. This is too late because segment header is
+/// expected in the blockchain at a block number that is derived from the last archived block of the
+/// segment. With 5 bytes left segment item header always fits, so the next block is always a part
+/// of the segment, even if none of its bytes fit.
+///
+/// NOTE: Changing this value changes archived history. `-4` instead of the original `-2` is
+/// possible because no segment on existing networks ended with 3 or 4 bytes left for the next
+/// block.
+const SEGMENT_SIZE_THRESHOLD: usize = RecordedHistorySegment::SIZE - 4;
 
 /// Segment represents a collection of items stored in archival history of the Subspace blockchain
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -501,9 +510,10 @@ impl Archiver {
                 let spill_over = segment_size - RecordedHistorySegment::SIZE;
 
                 // Due to compact vector length encoding in scale codec, spill over might happen to
-                // be the same or even bigger than the inserted segment item bytes, in which case
-                // last segment item insertion needs to be skipped to avoid out of range panic when
-                // trying to cut segment item internal bytes.
+                // be bigger than the inserted segment item bytes, in which case last segment item
+                // insertion needs to be skipped to avoid out of range panic when trying to cut
+                // segment item internal bytes. `SEGMENT_SIZE_THRESHOLD` makes this only possible
+                // for blocks of 1 GiB or larger.
                 let inner_bytes_size = match &segment_item {
                     SegmentItem::Padding => {
                         unreachable!("Buffer never contains SegmentItem::Padding; qed");

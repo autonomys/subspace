@@ -10,11 +10,13 @@ use crate::{
     CurrentBlockVoters, EnableRewardsAt, ParentBlockAuthorInfo, ParentBlockVoters,
     PotSlotIterations, PotSlotIterationsValue, SegmentCommitment, pallet,
 };
+use frame_support::inherent::{InherentData, ProvideInherent};
 use frame_support::{assert_err, assert_ok};
 use frame_system::{EventRecord, Phase};
 use rand::prelude::*;
 use schnorrkel::Keypair;
 use sp_consensus_slots::Slot;
+use sp_consensus_subspace::inherents::{INHERENT_IDENTIFIER, InherentError, InherentType};
 use sp_consensus_subspace::{PotExtension, SolutionRanges};
 use sp_runtime::DispatchError;
 use sp_runtime::traits::BlockNumberProvider;
@@ -1540,6 +1542,59 @@ fn set_pot_slot_iterations_works() {
                 NonZeroU32::new(130_000_000).unwrap()
             ),
             Err(DispatchError::Module(_))
+        );
+    });
+}
+
+#[test]
+#[expect(
+    deprecated,
+    reason = "ValidateUnsigned stays until the authorize API lands"
+)]
+fn segment_header_after_missing_one_is_invalid() {
+    new_test_ext(allow_all_pot_extension()).execute_with(|| {
+        // Segment header 1 was never included
+        Subspace::store_segment_headers(
+            RuntimeOrigin::none(),
+            vec![create_segment_header(SegmentIndex::ZERO)],
+        )
+        .unwrap();
+
+        let segment_headers = vec![create_segment_header(SegmentIndex::from(2))];
+        let mut inherent_data = InherentData::new();
+        inherent_data
+            .put_data(
+                INHERENT_IDENTIFIER,
+                &InherentType {
+                    segment_headers: segment_headers.clone(),
+                },
+            )
+            .unwrap();
+
+        // Block with segment header 2 is invalid
+        assert_eq!(
+            <Subspace as sp_runtime::traits::ValidateUnsigned>::pre_dispatch(
+                &Call::store_segment_headers { segment_headers }
+            ),
+            Err(InvalidTransaction::BadMandatory.into())
+        );
+        // Block without it is invalid too
+        assert_matches!(
+            <Subspace as ProvideInherent>::is_inherent_required(&inherent_data),
+            Ok(Some(InherentError::MissingSegmentHeadersList))
+        );
+        // And so is a block with both segment headers
+        assert_matches!(
+            <Subspace as ProvideInherent>::check_inherent(
+                &Call::store_segment_headers {
+                    segment_headers: vec![
+                        create_segment_header(SegmentIndex::ONE),
+                        create_segment_header(SegmentIndex::from(2)),
+                    ],
+                },
+                &inherent_data
+            ),
+            Err(InherentError::IncorrectSegmentHeadersList { .. })
         );
     });
 }
