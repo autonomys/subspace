@@ -15614,7 +15614,7 @@ dependencies = [
 
 [[package]]
 name = "subspace-bootstrap-node"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "clap",
  "futures",
@@ -15712,7 +15712,7 @@ dependencies = [
 
 [[package]]
 name = "subspace-farmer"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -15824,7 +15824,7 @@ dependencies = [
 
 [[package]]
 name = "subspace-gateway"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -15992,7 +15992,7 @@ dependencies = [
 
 [[package]]
 name = "subspace-node"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "auto-id-domain-runtime",
  "bip39 3.0.0",
