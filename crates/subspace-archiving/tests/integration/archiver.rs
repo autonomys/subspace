@@ -6,6 +6,7 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 use std::{assert_matches, iter};
 use subspace_archiving::archiver::{Archiver, ArchiverInstantiationError, SegmentItem};
+use subspace_archiving::reconstructor::Reconstructor;
 use subspace_core_primitives::hashes::Blake3Hash;
 use subspace_core_primitives::objects::{BlockObject, BlockObjectMapping, GlobalObject};
 use subspace_core_primitives::pieces::{Piece, Record};
@@ -779,4 +780,108 @@ fn many_small_blocks() {
             "Block {block_index}"
         );
     }
+}
+
+#[test]
+fn block_boundary_equal_to_segment_end_keeps_the_block() {
+    let kzg = Kzg::new();
+    let erasure_coding = ErasureCoding::new(
+        NonZeroUsize::new(Record::NUM_S_BUCKETS.next_power_of_two().ilog2() as usize)
+            .expect("Not zero; qed"),
+    )
+    .unwrap();
+    let mut archiver = Archiver::new(kzg, erasure_coding.clone());
+
+    // The second block is small, so its item header is one variant byte plus a four-byte compact
+    // length. The first block is sized so that this header ends exactly at the end of the record
+    // area, which is the boundary where the second block's payload would be split at offset zero.
+    let second_block_size = 20_000usize;
+    let second_block_header = 1 + Compact::compact_len(&(second_block_size as u32));
+    let first_block_size = RecordedHistorySegment::SIZE
+        // Segment enum variant
+        - 1
+        // Header of the second block's item, which lands exactly on the boundary
+        - second_block_header
+        // Header of the first block's own item
+        - 1
+        - Compact::compact_len(&(RecordedHistorySegment::SIZE as u32));
+    assert_eq!(
+        Compact::compact_len(&(first_block_size as u32)),
+        Compact::compact_len(&(RecordedHistorySegment::SIZE as u32)),
+        "The first block must keep the compact length this test assumes"
+    );
+
+    let first_block = vec![0x11u8; first_block_size];
+    assert!(
+        archiver
+            .add_block(first_block.clone(), BlockObjectMapping::default(), true)
+            .archived_segments
+            .is_empty()
+    );
+
+    let second_block = vec![0x22u8; second_block_size];
+    let archived_segments = archiver
+        .add_block(second_block.clone(), BlockObjectMapping::default(), true)
+        .archived_segments;
+    assert_eq!(archived_segments.len(), 1);
+    let mut segment_0 = archived_segments.into_iter().next().unwrap();
+
+    // The second block does not fit, so it belongs entirely to the next segment and this one is
+    // complete at the end of the first block.
+    assert_eq!(
+        segment_0.segment_header.last_archived_block(),
+        LastArchivedBlock {
+            number: 0,
+            archived_progress: ArchivedBlockProgress::Complete,
+        }
+    );
+
+    // Nothing is left over as a zero-length block start.
+    let to_pieces = |pieces: &ArchivedHistorySegment| {
+        pieces
+            .iter()
+            .map(|piece| Some(Piece::from(piece)))
+            .collect::<Vec<_>>()
+    };
+    let segment_items = Reconstructor::new(erasure_coding.clone())
+        .reconstruct_segment(&to_pieces(&segment_0.pieces))
+        .unwrap()
+        .into_items();
+    assert!(
+        !segment_items.iter().any(|item| matches!(
+            item,
+            SegmentItem::BlockStart { bytes, .. } if bytes.is_empty()
+        )),
+        "Segment must not end with a zero-length block start: {segment_items:?}"
+    );
+
+    // Fill the next segment and reconstruct both of them in order.
+    let third_block = vec![0x33u8; RecordedHistorySegment::SIZE];
+    let archived_segments = archiver
+        .add_block(third_block, BlockObjectMapping::default(), true)
+        .archived_segments;
+    assert_eq!(archived_segments.len(), 1);
+    let mut segment_1 = archived_segments.into_iter().next().unwrap();
+
+    let pieces_0 = to_pieces(&segment_0.pieces);
+    segment_0.pieces = Default::default();
+    let pieces_1 = to_pieces(&segment_1.pieces);
+    segment_1.pieces = Default::default();
+
+    let (reconstructor, contents_0) = Reconstructor::new(erasure_coding)
+        .add_segment(&pieces_0)
+        .unwrap();
+    let (_, contents_1) = reconstructor.add_segment(&pieces_1).unwrap();
+
+    let reconstructed = contents_0
+        .blocks
+        .iter()
+        .chain(&contents_1.blocks)
+        .map(|(block_number, block_bytes)| (*block_number, block_bytes.len()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reconstructed,
+        vec![(0, first_block_size), (1, second_block_size)],
+        "Both blocks must be reconstructed"
+    );
 }
