@@ -773,6 +773,84 @@ fn blocks_completed_at_segment_end() {
 }
 
 #[test]
+fn block_that_starts_at_the_very_end_of_a_segment() {
+    let erasure_coding = new_erasure_coding();
+    let mut archiver = Archiver::new(Kzg::new(), erasure_coding.clone());
+    let segment_overhead = Segment::default().encoded_size();
+    // Segment item enum variant and compact bytes length, which is 4 bytes for the first block
+    let first_block_item_overhead = 1 + 4;
+    // Leaves exactly enough space in the first segment for the enum variant and the compact bytes
+    // length of the second block, but not for any of its bytes
+    let second_block_item_overhead = 1 + 2;
+    let block_0 = {
+        let mut block = vec![
+            0u8;
+            RecordedHistorySegment::SIZE
+                - segment_overhead
+                - first_block_item_overhead
+                - second_block_item_overhead
+        ];
+        rand::rng().fill(block.as_mut_slice());
+        block
+    };
+    let block_1 = {
+        let mut block = vec![0u8; 1024];
+        rand::rng().fill(block.as_mut_slice());
+        block
+    };
+    let block_2 = {
+        let mut block = vec![0u8; RecordedHistorySegment::SIZE];
+        rand::rng().fill(block.as_mut_slice());
+        block
+    };
+    let archived_segments = [&block_0, &block_1, &block_2]
+        .into_iter()
+        .flat_map(|block| {
+            archiver
+                .add_block(block.clone(), BlockObjectMapping::default(), true)
+                .archived_segments
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(archived_segments.len(), 2);
+    // None of the second block's bytes are in the first segment
+    assert_eq!(
+        archived_segments[0].segment_header.last_archived_block(),
+        LastArchivedBlock {
+            number: 1,
+            archived_progress: ArchivedBlockProgress::Partial(0),
+        }
+    );
+
+    let mut reconstructor = Reconstructor::new(erasure_coding.clone());
+
+    {
+        let contents;
+        (reconstructor, contents) = reconstructor
+            .add_segment(&pieces_to_option_of_pieces(&archived_segments[0].pieces))
+            .unwrap();
+
+        assert_blocks(&contents.blocks, &[(0, &block_0)]);
+    }
+
+    {
+        let (_, contents) = reconstructor
+            .add_segment(&pieces_to_option_of_pieces(&archived_segments[1].pieces))
+            .unwrap();
+
+        assert_blocks(&contents.blocks, &[(1, &block_1)]);
+    }
+
+    {
+        let (_, contents) = Reconstructor::new(erasure_coding)
+            .add_segment(&pieces_to_option_of_pieces(&archived_segments[1].pieces))
+            .unwrap();
+
+        assert_blocks(&contents.blocks, &[(1, &block_1)]);
+    }
+}
+
+#[test]
 fn misplaced_parent_segment_header() {
     let erasure_coding = new_erasure_coding();
     let (_, archived_segments) = archive_blocks_for_forging(&erasure_coding);

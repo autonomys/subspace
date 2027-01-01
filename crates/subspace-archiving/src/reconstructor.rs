@@ -6,7 +6,6 @@ use crate::archiver::{Segment, SegmentItem};
 use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use core::mem;
 use parity_scale_codec::Decode;
 use subspace_core_primitives::BlockNumber;
 use subspace_core_primitives::pieces::{Piece, RawRecord};
@@ -63,8 +62,11 @@ pub struct Reconstructor {
     erasure_coding: ErasureCoding,
     /// Index of last segment added to reconstructor
     last_segment_index: Option<SegmentIndex>,
-    /// Partially reconstructed block waiting for more data, empty if there is none
-    partial_block: Vec<u8>,
+    /// Partially reconstructed block waiting for more data, `None` if there is none.
+    ///
+    /// A partial block can be empty when the archiver had space only for the segment item header of
+    /// the block at the end of a segment, and all of its bytes are in the next segment.
+    partial_block: Option<Vec<u8>>,
 }
 
 impl Reconstructor {
@@ -73,7 +75,7 @@ impl Reconstructor {
         Self {
             erasure_coding,
             last_segment_index: None,
-            partial_block: Vec::new(),
+            partial_block: None,
         }
     }
 
@@ -202,24 +204,28 @@ impl Reconstructor {
                 ArchivedBlockProgress::Complete => {
                     // The last archived block ended exactly with the previous segment, so if its
                     // beginning was reconstructed from previous segments, it is complete now
-                    if !self.partial_block.is_empty() {
-                        reconstructed_contents
-                            .blocks
-                            .push((number, mem::take(&mut self.partial_block)));
+                    if let Some(partial_block) = self.partial_block.take() {
+                        reconstructed_contents.blocks.push((number, partial_block));
                     }
 
                     next_block_number = number
                         .checked_add(1)
                         .ok_or(ReconstructorError::BlockNumberOverflow)?;
                 }
-                ArchivedBlockProgress::Partial(_bytes) => {
+                ArchivedBlockProgress::Partial(bytes) => {
                     next_block_number = number;
 
-                    if self.partial_block.is_empty() {
-                        // Will not be able to recover full block, bump right away
-                        next_block_number = next_block_number
-                            .checked_add(1)
-                            .ok_or(ReconstructorError::BlockNumberOverflow)?;
+                    if self.partial_block.is_none() {
+                        if bytes == 0 {
+                            // None of the block's bytes were archived in previous segments, so the
+                            // whole block is in this segment
+                            self.partial_block = Some(Vec::new());
+                        } else {
+                            // Will not be able to recover full block, bump right away
+                            next_block_number = next_block_number
+                                .checked_add(1)
+                                .ok_or(ReconstructorError::BlockNumberOverflow)?;
+                        }
                     }
                 }
             }
@@ -253,10 +259,10 @@ impl Reconstructor {
                     // Doesn't contain anything
                 }
                 SegmentItem::Block { bytes, .. } => {
-                    if !self.partial_block.is_empty() {
+                    if let Some(partial_block) = self.partial_block.take() {
                         reconstructed_contents
                             .blocks
-                            .push((next_block_number, mem::take(&mut self.partial_block)));
+                            .push((next_block_number, partial_block));
 
                         next_block_number = next_block_number
                             .checked_add(1)
@@ -272,26 +278,26 @@ impl Reconstructor {
                         .ok_or(ReconstructorError::BlockNumberOverflow)?;
                 }
                 SegmentItem::BlockStart { bytes, .. } => {
-                    if !self.partial_block.is_empty() {
+                    if let Some(partial_block) = self.partial_block.take() {
                         reconstructed_contents
                             .blocks
-                            .push((next_block_number, mem::take(&mut self.partial_block)));
+                            .push((next_block_number, partial_block));
 
                         next_block_number = next_block_number
                             .checked_add(1)
                             .ok_or(ReconstructorError::BlockNumberOverflow)?;
                     }
 
-                    self.partial_block = bytes;
+                    self.partial_block = Some(bytes);
                 }
                 SegmentItem::BlockContinuation { bytes, .. } => {
-                    if self.partial_block.is_empty() {
+                    let Some(partial_block) = &mut self.partial_block else {
                         // This is continuation from previous segment, we don't have the beginning
                         // of the block to continue.
                         continue;
-                    }
+                    };
 
-                    self.partial_block.extend_from_slice(&bytes);
+                    partial_block.extend_from_slice(&bytes);
                 }
                 SegmentItem::ParentSegmentHeader(_) => {
                     return Err(ReconstructorError::UnexpectedParentSegmentHeader);
