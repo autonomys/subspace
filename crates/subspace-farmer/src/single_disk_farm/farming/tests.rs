@@ -1,6 +1,6 @@
 use crate::farm::{FarmingError, FarmingNotification};
 use crate::single_disk_farm::Handlers;
-use crate::single_disk_farm::farming::{FarmingOptions, PlotAudit, farming};
+use crate::single_disk_farm::farming::{FarmingOptions, NON_FATAL_ERROR_LIMIT, PlotAudit, farming};
 use crate::single_disk_farm::test_utils::{MockNodeClient, PIECES_IN_SECTOR, sector_metadata};
 use async_lock::RwLock as AsyncRwLock;
 use futures::channel::mpsc;
@@ -43,11 +43,12 @@ impl ReadAtSync for MockPlot {
     }
 }
 
-/// Farm a single slot, returns the result, sectors that were invalidated and the number of
+/// Farm `slots_count` slots, returns the result, sectors that were invalidated and the number of
 /// notifications about non-fatal errors
-fn farm_slot(
+fn farm_slots(
     plot: MockPlot,
     solution_range: SolutionRange,
+    slots_count: usize,
 ) -> (Result<(), FarmingError>, Vec<SectorIndex>, usize) {
     let sectors_metadata = Arc::new(AsyncRwLock::new(
         (0..3)
@@ -68,17 +69,19 @@ fn farm_slot(
         }
     }));
 
-    // The sender is dropped, so farming stops after one slot
+    // The sender is dropped, so farming stops after the last slot
     let slot_info_notifications = {
-        let (mut slot_info_sender, slot_info_receiver) = mpsc::channel(1);
-        slot_info_sender
-            .try_send(SlotInfo {
-                slot_number: 1,
-                global_challenge: Blake3Hash::default(),
-                solution_range,
-                voting_solution_range: solution_range,
-            })
-            .unwrap();
+        let (mut slot_info_sender, slot_info_receiver) = mpsc::channel(slots_count);
+        for _ in 0..slots_count {
+            slot_info_sender
+                .try_send(SlotInfo {
+                    slot_number: 1,
+                    global_challenge: Blake3Hash::default(),
+                    solution_range,
+                    voting_solution_range: solution_range,
+                })
+                .unwrap();
+        }
         slot_info_receiver
     };
 
@@ -116,12 +119,13 @@ fn farm_slot(
 
 #[test]
 fn unreadable_sector_is_replotted() {
-    let (result, invalidated_sectors, non_fatal_errors) = farm_slot(
+    let (result, invalidated_sectors, non_fatal_errors) = farm_slots(
         MockPlot {
             unreadable_sectors: &[1],
         },
         // No solution candidates
         SolutionRange::MIN,
+        1,
     );
 
     result.unwrap();
@@ -130,33 +134,42 @@ fn unreadable_sector_is_replotted() {
 }
 
 #[test]
-fn unreadable_plot_is_fatal() {
-    let (result, invalidated_sectors, non_fatal_errors) = farm_slot(
-        MockPlot {
-            unreadable_sectors: &[0, 1, 2],
-        },
-        SolutionRange::MIN,
-    );
+fn unreadable_plot_is_fatal_if_persistent() {
+    let unreadable_plot = || MockPlot {
+        unreadable_sectors: &[0, 1, 2],
+    };
 
-    let error = result.unwrap_err();
-    assert!(error.is_fatal());
+    // Sectors are not replotted, since it is not clear that the problem is with them
+    let (result, invalidated_sectors, non_fatal_errors) = farm_slots(
+        unreadable_plot(),
+        SolutionRange::MIN,
+        NON_FATAL_ERROR_LIMIT - 1,
+    );
+    result.unwrap();
+    assert!(invalidated_sectors.is_empty());
+    assert_eq!(non_fatal_errors, NON_FATAL_ERROR_LIMIT - 1);
+
+    let (result, invalidated_sectors, _non_fatal_errors) =
+        farm_slots(unreadable_plot(), SolutionRange::MIN, NON_FATAL_ERROR_LIMIT);
     assert_matches!(
-        error,
-        FarmingError::LowLevelAuditing(AuditingError::PlotReading { .. })
+        result,
+        Err(FarmingError::LowLevelAuditing(
+            AuditingError::PlotReading { .. }
+        ))
     );
     assert!(invalidated_sectors.is_empty());
-    assert_eq!(non_fatal_errors, 0);
 }
 
 #[test]
 fn sector_with_corrupted_contents_map_is_replotted() {
     // Every chunk is a solution candidate, but sector contents map filled with zeroes has an
     // invalid checksum
-    let (result, invalidated_sectors, non_fatal_errors) = farm_slot(
+    let (result, invalidated_sectors, non_fatal_errors) = farm_slots(
         MockPlot {
             unreadable_sectors: &[],
         },
         SolutionRange::MAX,
+        1,
     );
 
     result.unwrap();

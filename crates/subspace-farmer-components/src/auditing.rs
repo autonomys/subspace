@@ -31,25 +31,13 @@ pub enum AuditingError {
         /// Low-level error
         error: io::Error,
     },
-    /// None of the s-buckets could be read, so the problem is with the whole plot rather than with
-    /// individual sectors
+    /// None of the s-buckets could be read, so the problem is likely with the whole plot rather than
+    /// with individual sectors
     #[error("Failed to read s-buckets of all audited sectors: {error}")]
     PlotReading {
         /// Low-level error of one of the sectors
         error: io::Error,
     },
-}
-
-impl AuditingError {
-    /// Whether this error is fatal and makes farm unusable
-    pub fn is_fatal(&self) -> bool {
-        match self {
-            // Storage may fail to read old data of a sector, while it works otherwise, replotting
-            // the sector writes new data
-            AuditingError::SBucketReading { .. } => false,
-            AuditingError::PlotReading { .. } => true,
-        }
-    }
 }
 
 /// Result of sector audit
@@ -143,6 +131,8 @@ where
 ///
 /// A sector that failed to be read doesn't affect results of other sectors, but if none of the
 /// sectors could be read, then [`AuditingError::PlotReading`] is returned for the whole plot.
+/// Sectors with an empty s-bucket are not read, so this may also happen when only some of the sectors
+/// are affected.
 pub fn audit_plot_sync<'a, 'b, Plot>(
     public_key: &'a PublicKey,
     global_challenge: &Blake3Hash,
