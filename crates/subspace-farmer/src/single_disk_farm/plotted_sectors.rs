@@ -30,11 +30,18 @@ impl PlottedSectors for SingleDiskPlottedSectors {
         let public_key_hash = self.public_key.hash();
         let num_sectors = self.sectors_metadata.read().await.len();
         // Sector metadata is cloned one at a time as the stream is consumed rather than all of it
-        // upfront, sectors are never removed, so all of them up to `num_sectors` will be found
+        // upfront, sectors are never removed, so all of them up to `num_sectors` will be found.
+        // Invalidated sectors are skipped since their pieces can't be read.
         Ok(Box::new(Box::pin(
             stream::iter((0..).zip(0..num_sectors)).filter_map(
                 move |(sector_index, index)| async move {
-                    let sector_metadata = self.sectors_metadata.read().await.get(index)?.clone();
+                    let sector_metadata = self
+                        .sectors_metadata
+                        .read()
+                        .await
+                        .get(index)
+                        .filter(|sector_metadata| !sector_metadata.is_invalidated())?
+                        .clone();
 
                     let sector_id =
                         SectorId::new(public_key_hash, sector_index, sector_metadata.history_size);

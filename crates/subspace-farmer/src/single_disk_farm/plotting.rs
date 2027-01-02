@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use crate::farm::{SectorExpirationDetails, SectorPlottingDetails, SectorUpdate};
 use crate::node_client::NodeClient;
 use crate::plotter::{Plotter, SectorPlottingProgress};
@@ -342,7 +345,9 @@ where
             }
         };
 
+        // Invalidated sector needs to be replotted even if history has not grown since then
         if let Some(old_sector_metadata) = &maybe_old_sector_metadata
+            && !old_sector_metadata.is_invalidated()
             && farmer_app_info.protocol_info.history_size <= old_sector_metadata.history_size
         {
             if farmer_app_info.protocol_info.min_sector_lifetime == HistorySize::ONE {
@@ -885,10 +890,35 @@ where
         trace!(%segment_index, "New archived segment received");
 
         let sectors_metadata = sectors_metadata.read().await;
-        let sectors_to_check = sectors_metadata
-            .iter()
-            .map(|sector_metadata| (sector_metadata.sector_index, sector_metadata.history_size));
-        for (sector_index, history_size) in sectors_to_check {
+        for sector_metadata in sectors_metadata.iter() {
+            let sector_index = sector_metadata.sector_index;
+            let history_size = sector_metadata.history_size;
+
+            // Invalidated sector is the same as expired, regardless of when it would have expired
+            // otherwise
+            if sector_metadata.is_invalidated() {
+                debug!(
+                    %sector_index,
+                    %history_size,
+                    "Sector was invalidated, scheduling replotting"
+                );
+
+                if let Some(metrics) = metrics {
+                    metrics.update_sector_state(SectorState::Expired);
+                }
+                handlers.sector_update.call_simple(&(
+                    sector_index,
+                    SectorUpdate::Expiration(SectorExpirationDetails::Expired),
+                ));
+
+                // Time to replot
+                sectors_to_replot.push(SectorToReplot {
+                    sector_index,
+                    expires_at: segment_index,
+                });
+                continue;
+            }
+
             if let Some(Some(expires_at)) =
                 sectors_expire_at.get(usize::from(sector_index)).copied()
             {

@@ -65,6 +65,19 @@ pub struct SectorMetadata {
 }
 
 impl SectorMetadata {
+    /// Invalidate metadata of a sector that turned out to be unreadable or corrupted, all of its
+    /// s-buckets become empty, while the rest of the metadata still identifies what was plotted
+    pub fn invalidate(&mut self) {
+        self.s_bucket_sizes.fill(0);
+    }
+
+    /// Whether this metadata was [invalidated](Self::invalidate())
+    pub fn is_invalidated(&self) -> bool {
+        self.s_bucket_sizes
+            .iter()
+            .all(|&s_bucket_size| s_bucket_size == 0)
+    }
+
     /// Returns offsets of each s-bucket relatively to the beginning of the sector (in chunks)
     pub fn s_bucket_offsets(&self) -> Box<[u32; Record::NUM_S_BUCKETS]> {
         let s_bucket_offsets = self

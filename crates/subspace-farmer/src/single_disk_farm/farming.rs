@@ -19,17 +19,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use subspace_core_primitives::PublicKey;
-use subspace_core_primitives::pieces::Record;
 use subspace_core_primitives::pos::PosSeed;
 use subspace_core_primitives::sectors::SectorIndex;
-use subspace_core_primitives::segments::{HistorySize, SegmentIndex};
+use subspace_core_primitives::segments::HistorySize;
 use subspace_core_primitives::solutions::{Solution, SolutionRange};
 use subspace_erasure_coding::ErasureCoding;
 use subspace_farmer_components::ReadAtSync;
 use subspace_farmer_components::auditing::{AuditingError, audit_plot_sync};
 use subspace_farmer_components::proving::{ProvableSolutions, ProvingError};
 use subspace_farmer_components::reading::ReadSectorRecordChunksMode;
-use subspace_farmer_components::sector::{SectorMetadata, SectorMetadataChecksummed};
+use subspace_farmer_components::sector::SectorMetadataChecksummed;
 use subspace_kzg::Kzg;
 use subspace_proof_of_space::{Table, TableGenerator};
 use subspace_rpc_primitives::{SlotInfo, SolutionResponse};
@@ -333,7 +332,12 @@ where
                                 %error,
                                 "Failed to prove, scheduling sector for replotting"
                             );
-                            problematic_sectors.push(sector_index);
+                            if let Some(sector_metadata) =
+                                sectors_metadata.get(usize::from(sector_index))
+                            {
+                                problematic_sectors
+                                    .push((sector_index, sector_metadata.history_size));
+                            }
                             // Do not error completely as disk corruption or other reasons why
                             // proving might fail
                             start = Instant::now();
@@ -430,28 +434,23 @@ where
             handlers
                 .farming_notification
                 .call_simple(&FarmingNotification::NonFatalError(Arc::new(error)));
-
-            for sector_index in problematic_sectors.drain(..) {
-                // Inform others that this sector is being modified
-                sectors_being_modified.write().await.insert(sector_index);
-                // Replace metadata with a dummy one, so it will be picked up for replotting next
-                if let Some(existing_sector_metadata) = sectors_metadata
-                    .write()
-                    .await
-                    .get_mut(sector_index as usize)
-                {
-                    *existing_sector_metadata = SectorMetadataChecksummed::from(SectorMetadata {
-                        sector_index,
-                        pieces_in_sector: existing_sector_metadata.pieces_in_sector,
-                        s_bucket_sizes: Box::new([0; Record::NUM_S_BUCKETS]),
-                        history_size: HistorySize::from(SegmentIndex::ZERO),
-                    });
-                }
-                // Inform others that this sector is no longer being modified
-                sectors_being_modified.write().await.remove(&sector_index);
-            }
         } else {
             non_fatal_errors = 0;
+        }
+
+        // Failed proving of a sector doesn't fail farming of the slot, so this runs
+        // regardless of the result
+        if !problematic_sectors.is_empty() {
+            let mut sectors_metadata = sectors_metadata.write().await;
+            for (sector_index, history_size) in problematic_sectors {
+                // Invalidate metadata, so the sector is replotted, unless it was already replotted
+                // in the meantime
+                if let Some(sector_metadata) = sectors_metadata.get_mut(usize::from(sector_index))
+                    && sector_metadata.history_size == history_size
+                {
+                    sector_metadata.invalidate();
+                }
+            }
         }
     }
 
