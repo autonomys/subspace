@@ -14,6 +14,8 @@ pub mod plot_cache;
 mod plotted_sectors;
 mod plotting;
 mod reward_signing;
+#[cfg(test)]
+mod test_utils;
 
 use crate::disk_piece_cache::{DiskPieceCache, DiskPieceCacheError};
 use crate::farm::{
@@ -1446,31 +1448,35 @@ impl SingleDiskFarm {
             for sector_index in 0..metadata_header.plotted_sector_count {
                 let sector_offset =
                     RESERVED_PLOT_METADATA + sector_metadata_size as u64 * u64::from(sector_index);
-                metadata_file.read_exact_at(&mut sector_metadata_bytes, sector_offset)?;
 
-                let sector_metadata =
-                    match SectorMetadataChecksummed::decode(&mut sector_metadata_bytes.as_ref()) {
-                        Ok(sector_metadata) => sector_metadata,
-                        Err(error) => {
-                            warn!(
-                                path = %metadata_file_path.display(),
-                                %error,
-                                %sector_index,
-                                "Failed to decode sector metadata, replacing with dummy expired \
-                                sector metadata"
-                            );
+                let maybe_sector_metadata = metadata_file
+                    .read_exact_at(&mut sector_metadata_bytes, sector_offset)
+                    .and_then(|()| {
+                        SectorMetadataChecksummed::decode(&mut sector_metadata_bytes.as_ref())
+                            .map_err(io::Error::other)
+                    });
+                let sector_metadata = match maybe_sector_metadata {
+                    Ok(sector_metadata) => sector_metadata,
+                    Err(error) => {
+                        warn!(
+                            path = %metadata_file_path.display(),
+                            %error,
+                            %sector_index,
+                            "Failed to read or decode sector metadata, replacing with dummy expired \
+                            sector metadata"
+                        );
 
-                            let dummy_sector = SectorMetadataChecksummed::from(SectorMetadata {
-                                sector_index,
-                                pieces_in_sector,
-                                s_bucket_sizes: Box::new([0; Record::NUM_S_BUCKETS]),
-                                history_size: HistorySize::from(SegmentIndex::ZERO),
-                            });
-                            metadata_file.write_all_at(&dummy_sector.encode(), sector_offset)?;
+                        let dummy_sector = SectorMetadataChecksummed::from(SectorMetadata {
+                            sector_index,
+                            pieces_in_sector,
+                            s_bucket_sizes: Box::new([0; Record::NUM_S_BUCKETS]),
+                            history_size: HistorySize::from(SegmentIndex::ZERO),
+                        });
+                        metadata_file.write_all_at(&dummy_sector.encode(), sector_offset)?;
 
-                            dummy_sector
-                        }
-                    };
+                        dummy_sector
+                    }
+                };
                 sectors_metadata.push(sector_metadata);
             }
 

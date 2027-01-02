@@ -4,6 +4,8 @@
 //! be useful externally (for example for benchmarking purposes in CLI).
 
 pub mod rayon_files;
+#[cfg(test)]
+mod tests;
 
 use crate::farm::{
     AuditingDetails, FarmingError, FarmingNotification, ProvingDetails, ProvingResult,
@@ -19,21 +21,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use subspace_core_primitives::PublicKey;
-use subspace_core_primitives::pieces::Record;
 use subspace_core_primitives::pos::PosSeed;
 use subspace_core_primitives::sectors::SectorIndex;
-use subspace_core_primitives::segments::{HistorySize, SegmentIndex};
+use subspace_core_primitives::segments::HistorySize;
 use subspace_core_primitives::solutions::{Solution, SolutionRange};
 use subspace_erasure_coding::ErasureCoding;
 use subspace_farmer_components::ReadAtSync;
 use subspace_farmer_components::auditing::{AuditingError, audit_plot_sync};
 use subspace_farmer_components::proving::{ProvableSolutions, ProvingError};
 use subspace_farmer_components::reading::ReadSectorRecordChunksMode;
-use subspace_farmer_components::sector::{SectorMetadata, SectorMetadataChecksummed};
+use subspace_farmer_components::sector::SectorMetadataChecksummed;
 use subspace_kzg::Kzg;
 use subspace_proof_of_space::{Table, TableGenerator};
 use subspace_rpc_primitives::{SlotInfo, SolutionResponse};
-use tracing::{Span, debug, error, info, trace, warn};
+use tracing::{Span, debug, info, trace, warn};
 
 /// How many non-fatal errors should happen in a row before farm is considered non-operational
 const NON_FATAL_ERROR_LIMIT: usize = 10;
@@ -111,7 +112,11 @@ where
         Self(plot)
     }
 
-    /// Audit this plot
+    /// Audit this plot.
+    ///
+    /// Sectors that can't be audited or whose solution candidates can't be turned into solutions
+    /// are returned with an error, such that they can be replotted. An error for the whole plot is
+    /// only returned if none of the sectors can be audited.
     #[allow(clippy::type_complexity)]
     pub fn audit<'b, PosTable>(
         &'a self,
@@ -119,8 +124,11 @@ where
     ) -> Result<
         Vec<(
             SectorIndex,
-            impl ProvableSolutions<Item = Result<Solution<PublicKey>, ProvingError>>
-            + use<'a, PosTable, Plot>,
+            Result<
+                impl ProvableSolutions<Item = Result<Solution<PublicKey>, ProvingError>>
+                + use<'a, PosTable, Plot>,
+                FarmingError,
+            >,
         )>,
         AuditingError,
     >
@@ -150,10 +158,15 @@ where
 
         Ok(audit_results
             .into_iter()
-            .filter_map(|audit_results| {
-                let sector_index = audit_results.sector_index;
+            .filter_map(|audit_result| {
+                let sector_index = audit_result.sector_index;
+                let solution_candidates = match audit_result.solution_candidates {
+                    Ok(solution_candidates) => solution_candidates,
+                    Err(error) => {
+                        return Some((sector_index, Err(FarmingError::LowLevelAuditing(error))));
+                    }
+                };
 
-                let solution_candidates = audit_results.solution_candidates;
                 let is_post_cutover =
                     super::is_post_cutover(cutover, solution_candidates.history_size());
                 let table_generator = PosTable::generator_for(is_post_cutover);
@@ -169,13 +182,7 @@ where
                 let sector_solutions = match sector_solutions {
                     Ok(solutions) => solutions,
                     Err(error) => {
-                        warn!(
-                            %error,
-                            %sector_index,
-                            "Failed to turn solution candidates into solutions",
-                        );
-
-                        return None;
+                        return Some((sector_index, Err(FarmingError::LowLevelProving(error))));
                     }
                 };
 
@@ -183,7 +190,7 @@ where
                     return None;
                 }
 
-                Some((sector_index, sector_solutions))
+                Some((sector_index, Ok(sector_solutions)))
             })
             .collect())
     }
@@ -262,7 +269,7 @@ where
 
             debug!(%slot, sector_count = %sectors_metadata.len(), "Reading sectors");
 
-            let mut sectors_solutions = {
+            let audit_results = {
                 let sectors_being_modified = &*sectors_being_modified.read().await;
 
                 thread_pool
@@ -283,6 +290,39 @@ where
                     })
                     .map_err(FarmingError::LowLevelAuditing)?
             };
+
+            let mut sectors_solutions = Vec::with_capacity(audit_results.len());
+            for (sector_index, maybe_sector_solutions) in audit_results {
+                let error = match maybe_sector_solutions {
+                    Ok(sector_solutions) => {
+                        sectors_solutions.push((sector_index, sector_solutions));
+                        continue;
+                    }
+                    Err(error) => error,
+                };
+
+                if error.is_fatal() {
+                    return Err(error);
+                }
+
+                // Only this sector is affected, replotting overwrites data that can't be read or is
+                // corrupted
+                warn!(
+                    %slot,
+                    %sector_index,
+                    %error,
+                    "Failed to audit, scheduling sector for replotting"
+                );
+                if let Some(sector_metadata) = sectors_metadata.get(usize::from(sector_index)) {
+                    problematic_sectors.push((sector_index, sector_metadata.history_size));
+                }
+                if let Some(metrics) = &metrics {
+                    metrics.note_farming_error(&error);
+                }
+                handlers
+                    .farming_notification
+                    .call_simple(&FarmingNotification::NonFatalError(Arc::new(error)));
+            }
 
             sectors_solutions.sort_by(|a, b| {
                 let a_solution_distance =
@@ -327,13 +367,18 @@ where
                                 metrics
                                     .observe_proving_time(&start.elapsed(), ProvingResult::Failed);
                             }
-                            error!(
+                            warn!(
                                 %slot,
                                 %sector_index,
                                 %error,
                                 "Failed to prove, scheduling sector for replotting"
                             );
-                            problematic_sectors.push(sector_index);
+                            if let Some(sector_metadata) =
+                                sectors_metadata.get(usize::from(sector_index))
+                            {
+                                problematic_sectors
+                                    .push((sector_index, sector_metadata.history_size));
+                            }
                             // Do not error completely as disk corruption or other reasons why
                             // proving might fail
                             start = Instant::now();
@@ -430,28 +475,23 @@ where
             handlers
                 .farming_notification
                 .call_simple(&FarmingNotification::NonFatalError(Arc::new(error)));
-
-            for sector_index in problematic_sectors.drain(..) {
-                // Inform others that this sector is being modified
-                sectors_being_modified.write().await.insert(sector_index);
-                // Replace metadata with a dummy one, so it will be picked up for replotting next
-                if let Some(existing_sector_metadata) = sectors_metadata
-                    .write()
-                    .await
-                    .get_mut(sector_index as usize)
-                {
-                    *existing_sector_metadata = SectorMetadataChecksummed::from(SectorMetadata {
-                        sector_index,
-                        pieces_in_sector: existing_sector_metadata.pieces_in_sector,
-                        s_bucket_sizes: Box::new([0; Record::NUM_S_BUCKETS]),
-                        history_size: HistorySize::from(SegmentIndex::ZERO),
-                    });
-                }
-                // Inform others that this sector is no longer being modified
-                sectors_being_modified.write().await.remove(&sector_index);
-            }
         } else {
             non_fatal_errors = 0;
+        }
+
+        // Failed auditing or proving of a sector doesn't fail farming of the slot, so this runs
+        // regardless of the result
+        if !problematic_sectors.is_empty() {
+            let mut sectors_metadata = sectors_metadata.write().await;
+            for (sector_index, history_size) in problematic_sectors {
+                // Invalidate metadata, so the sector is replotted, unless it was already replotted
+                // in the meantime
+                if let Some(sector_metadata) = sectors_metadata.get_mut(usize::from(sector_index))
+                    && sector_metadata.history_size == history_size
+                {
+                    sector_metadata.invalidate();
+                }
+            }
         }
     }
 

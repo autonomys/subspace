@@ -3,7 +3,7 @@
 use crate::commands::shared::DiskFarm;
 use anyhow::anyhow;
 use async_lock::Mutex as AsyncMutex;
-use backon::ExponentialBuilder;
+use backon::{BackoffBuilder, ExponentialBuilder};
 use bytesize::ByteSize;
 use clap::Parser;
 use futures::stream::FuturesUnordered;
@@ -37,7 +37,10 @@ use subspace_process::{AsyncJoinOnDrop, run_future_in_dedicated_thread};
 use subspace_proof_of_space::Table;
 use tracing::{Instrument, error, info, info_span, warn};
 
-const FARM_ERROR_PRINT_INTERVAL: Duration = Duration::from_secs(30);
+/// Initial interval between repeated messages about a farm that errored and stopped
+const FARM_ERROR_PRINT_INITIAL_INTERVAL: Duration = Duration::from_secs(30);
+/// Max interval between repeated messages about a farm that errored and stopped
+const FARM_ERROR_PRINT_MAX_INTERVAL: Duration = Duration::from_mins(30);
 /// Interval between farmer self-identification broadcast messages
 pub(super) const FARMER_IDENTIFICATION_BROADCAST_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -403,8 +406,14 @@ where
                         } else {
                             farm_errors.push(AsyncJoinOnDrop::new(
                                 tokio::spawn(async move {
-                                    loop {
-                                        tokio::time::sleep(FARM_ERROR_PRINT_INTERVAL).await;
+                                    let print_intervals = ExponentialBuilder::new()
+                                        .with_min_delay(FARM_ERROR_PRINT_INITIAL_INTERVAL)
+                                        .with_max_delay(FARM_ERROR_PRINT_MAX_INTERVAL)
+                                        .without_max_times()
+                                        .build();
+
+                                    for print_interval in print_intervals {
+                                        tokio::time::sleep(print_interval).await;
 
                                         error!(
                                             %farm_index,

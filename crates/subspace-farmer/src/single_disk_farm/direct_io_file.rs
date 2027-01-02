@@ -7,6 +7,7 @@ use std::path::Path;
 use std::{io, mem};
 use subspace_farmer_components::ReadAtSync;
 use subspace_farmer_components::file_ext::{FileExt, OpenOptionsExt};
+use tracing::warn;
 
 /// 4096 is as a relatively safe size due to sector size on SSDs commonly being 512 or 4096 bytes
 pub const DISK_SECTOR_SIZE: usize = 4096;
@@ -208,10 +209,26 @@ impl DirectIoFile {
         Ok(&scratch_buffer[padding..][..bytes_to_read])
     }
 
+    /// Read a page that will be partially overwritten.
+    ///
+    /// Storage may fail to read old data, while it works otherwise, which must not prevent
+    /// overwriting it. The rest of such page is lost already, so it is replaced with zeroes. If the
+    /// problem is with the whole storage, then writing will fail too.
+    fn read_partially_written_page(&self, page: &mut [u8], page_offset: u64) {
+        if let Err(error) = self.file.read_exact_at(page, page_offset) {
+            warn!(
+                %error,
+                %page_offset,
+                "Failed to read partially overwritten page, filling the rest of it with zeroes"
+            );
+            page.fill(0);
+        }
+    }
+
     /// Panics on writes over `MAX_READ_SIZE` (including padding on both ends)
     fn write_all_at_internal(
         &self,
-        scratch_buffer: &mut Vec<AlignedSectorSize>,
+        scratch_buffer: &mut [AlignedSectorSize],
         bytes_to_write: &[u8],
         offset: u64,
     ) -> io::Result<()> {
@@ -226,34 +243,36 @@ impl DirectIoFile {
         let aligned_offset = offset / DISK_SECTOR_SIZE as u64 * DISK_SECTOR_SIZE as u64;
         let padding = (offset - aligned_offset) as usize;
 
-        // Calculate the size of the read including padding on both ends
-        let bytes_to_read =
-            (padding + bytes_to_write.len()).div_ceil(DISK_SECTOR_SIZE) * DISK_SECTOR_SIZE;
+        // End of the written bytes and size of the write including padding on both ends
+        let end = padding + bytes_to_write.len();
+        let aligned_size = end.next_multiple_of(DISK_SECTOR_SIZE);
+        let scratch_buffer = &mut AlignedSectorSize::slice_mut_to_repr(scratch_buffer)
+            .as_flattened_mut()[..aligned_size];
 
-        if padding == 0 && bytes_to_read == bytes_to_write.len() {
-            let scratch_buffer =
-                AlignedSectorSize::slice_mut_to_repr(scratch_buffer).as_flattened_mut();
-            let scratch_buffer = &mut scratch_buffer[..bytes_to_read];
-            scratch_buffer.copy_from_slice(bytes_to_write);
-            self.file.write_all_at(scratch_buffer, offset)?;
-        } else {
-            // Read whole pages where `bytes_to_write` will be written
-            self.read_exact_at_internal(scratch_buffer, bytes_to_read, aligned_offset)?;
-            let scratch_buffer =
-                AlignedSectorSize::slice_mut_to_repr(scratch_buffer).as_flattened_mut();
-            let scratch_buffer = &mut scratch_buffer[..bytes_to_read];
-            // Update contents of existing pages and write into the file
-            scratch_buffer[padding..][..bytes_to_write.len()].copy_from_slice(bytes_to_write);
-            self.file.write_all_at(scratch_buffer, aligned_offset)?;
+        // Only the first and the last page can be written partially, the rest of their contents must
+        // be preserved. Other pages are not read, they are overwritten completely.
+        let last_page_start = aligned_size - DISK_SECTOR_SIZE;
+        if padding != 0 {
+            self.read_partially_written_page(
+                &mut scratch_buffer[..DISK_SECTOR_SIZE],
+                aligned_offset,
+            );
+        }
+        if end != aligned_size && (padding == 0 || last_page_start != 0) {
+            self.read_partially_written_page(
+                &mut scratch_buffer[last_page_start..],
+                aligned_offset + last_page_start as u64,
+            );
         }
 
-        Ok(())
+        scratch_buffer[padding..end].copy_from_slice(bytes_to_write);
+        self.file.write_all_at(scratch_buffer, aligned_offset)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::single_disk_farm::direct_io_file::{DirectIoFile, MAX_READ_SIZE};
+    use crate::single_disk_farm::direct_io_file::{DISK_SECTOR_SIZE, DirectIoFile, MAX_READ_SIZE};
     use rand::prelude::*;
     use std::fs;
     use subspace_farmer_components::file_ext::FileExt;
@@ -314,5 +333,25 @@ mod tests {
             // Ensure it is correct too
             assert_eq!(data, buffer.as_slice(), "Offset {offset}, size {size}");
         }
+    }
+
+    #[test]
+    fn write_over_unreadable_pages() {
+        let tempdir = tempdir().unwrap();
+        let file_path = tempdir.as_ref().join("file.bin");
+        let existing_data = vec![1u8; DISK_SECTOR_SIZE];
+        fs::write(&file_path, &existing_data).unwrap();
+
+        let file = DirectIoFile::open(&file_path).unwrap();
+
+        // Reads past the end of the file fail, so only the first of three pages can be read
+        let offset = 5;
+        let data = vec![2u8; DISK_SECTOR_SIZE * 2];
+        file.write_all_at(&data, offset as u64).unwrap();
+
+        let mut expected_contents = vec![0u8; DISK_SECTOR_SIZE * 3];
+        expected_contents[..DISK_SECTOR_SIZE].copy_from_slice(&existing_data);
+        expected_contents[offset..][..data.len()].copy_from_slice(&data);
+        assert_eq!(fs::read(&file_path).unwrap(), expected_contents);
     }
 }

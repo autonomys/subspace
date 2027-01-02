@@ -18,7 +18,7 @@ use subspace_farmer_components::reading::ReadSectorRecordChunksMode;
 use subspace_farmer_components::sector::{SectorMetadataChecksummed, sector_size};
 use subspace_farmer_components::{ReadAt, ReadAtAsync, ReadAtSync, reading};
 use subspace_proof_of_space::Table;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 #[derive(Debug)]
 struct ReadPieceRequest {
@@ -169,6 +169,11 @@ async fn read_pieces<PosTable, S>(
 
             (sector_metadata, sector_count)
         };
+
+        if sector_metadata.is_invalidated() {
+            debug!(%sector_index, "Tried to read piece from sector that is invalidated");
+            continue;
+        }
 
         // Sector must be plotted
         if sector_index >= sector_count {

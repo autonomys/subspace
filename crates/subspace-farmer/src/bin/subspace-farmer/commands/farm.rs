@@ -3,7 +3,7 @@ use crate::commands::shared::wgpu::{WgpuPlottingOptions, init_wgpu_plotter};
 use crate::commands::shared::{DiskFarm, PlottingThreadPriority, derive_libp2p_keypair};
 use anyhow::anyhow;
 use async_lock::{Mutex as AsyncMutex, RwLock as AsyncRwLock, Semaphore};
-use backon::ExponentialBuilder;
+use backon::{BackoffBuilder, ExponentialBuilder};
 use bytesize::ByteSize;
 use clap::{Parser, ValueHint};
 use futures::channel::oneshot;
@@ -59,7 +59,10 @@ const GET_PIECE_MAX_INTERVAL: Duration = Duration::from_secs(40);
 /// NOTE: for large gaps between the plotted part and the end of the file plot cache will result in
 /// very long period of writing zeroes on Windows, see https://stackoverflow.com/q/78058306/3806795
 const MAX_SPACE_PLEDGED_FOR_PLOT_CACHE_ON_WINDOWS: u64 = 7 * 1024 * 1024 * 1024 * 1024;
-const FARM_ERROR_PRINT_INTERVAL: Duration = Duration::from_secs(30);
+/// Initial interval between repeated messages about a farm that errored and stopped
+const FARM_ERROR_PRINT_INITIAL_INTERVAL: Duration = Duration::from_secs(30);
+/// Max interval between repeated messages about a farm that errored and stopped
+const FARM_ERROR_PRINT_MAX_INTERVAL: Duration = Duration::from_mins(30);
 const PLOTTING_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Multiplier on top of outgoing connections number for piece downloading purposes
 const PIECE_PROVIDER_MULTIPLIER: usize = 10;
@@ -758,8 +761,14 @@ where
                         } else {
                             farm_errors.push(AsyncJoinOnDrop::new(
                                 tokio::spawn(async move {
-                                    loop {
-                                        tokio::time::sleep(FARM_ERROR_PRINT_INTERVAL).await;
+                                    let print_intervals = ExponentialBuilder::new()
+                                        .with_min_delay(FARM_ERROR_PRINT_INITIAL_INTERVAL)
+                                        .with_max_delay(FARM_ERROR_PRINT_MAX_INTERVAL)
+                                        .without_max_times()
+                                        .build();
+
+                                    for print_interval in print_intervals {
+                                        tokio::time::sleep(print_interval).await;
 
                                         error!(
                                             %farm_index,
