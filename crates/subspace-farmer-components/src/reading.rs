@@ -102,7 +102,8 @@ impl ReadingError {
             ReadingError::FailedToErasureDecodeRecord { .. } => false,
             ReadingError::WrongRecordSizeAfterDecoding { .. } => false,
             ReadingError::FailedToDecodeSectorContentsMap(_) => false,
-            ReadingError::Io(_) => true,
+            // Only affects the sector that is being read
+            ReadingError::Io(_) => false,
             ReadingError::ChecksumMismatch => false,
         }
     }

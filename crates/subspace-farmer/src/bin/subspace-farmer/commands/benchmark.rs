@@ -391,7 +391,8 @@ where
 
                         audit_results.pop().unwrap()
                     },
-                    |(_sector_index, mut provable_solutions)| {
+                    |(_sector_index, provable_solutions)| {
+                        let mut provable_solutions = provable_solutions.unwrap();
                         while black_box(provable_solutions.next()).is_none() {
                             // Try to create one solution and exit
                         }
@@ -416,7 +417,8 @@ where
 
                         audit_results.pop().unwrap()
                     },
-                    |(_sector_index, mut provable_solutions)| {
+                    |(_sector_index, provable_solutions)| {
+                        let mut provable_solutions = provable_solutions.unwrap();
                         while black_box(provable_solutions.next()).is_none() {
                             // Try to create one solution and exit
                         }
@@ -465,7 +467,8 @@ where
 
                         audit_results.pop().unwrap()
                     },
-                    |(_sector_index, mut provable_solutions)| {
+                    |(_sector_index, provable_solutions)| {
+                        let mut provable_solutions = provable_solutions.unwrap();
                         while black_box(provable_solutions.next()).is_none() {
                             // Try to create one solution and exit
                         }
@@ -490,7 +493,8 @@ where
 
                         audit_results.pop().unwrap()
                     },
-                    |(_sector_index, mut provable_solutions)| {
+                    |(_sector_index, provable_solutions)| {
+                        let mut provable_solutions = provable_solutions.unwrap();
                         while black_box(provable_solutions.next()).is_none() {
                             // Try to create one solution and exit
                         }
@@ -537,7 +541,8 @@ where
 
                         audit_results.pop().unwrap()
                     },
-                    |(_sector_index, mut provable_solutions)| {
+                    |(_sector_index, provable_solutions)| {
+                        let mut provable_solutions = provable_solutions.unwrap();
                         while black_box(provable_solutions.next()).is_none() {
                             // Try to create one solution and exit
                         }
@@ -562,7 +567,8 @@ where
 
                         audit_results.pop().unwrap()
                     },
-                    |(_sector_index, mut provable_solutions)| {
+                    |(_sector_index, provable_solutions)| {
+                        let mut provable_solutions = provable_solutions.unwrap();
                         while black_box(provable_solutions.next()).is_none() {
                             // Try to create one solution and exit
                         }

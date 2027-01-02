@@ -181,7 +181,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         .unwrap();
 
         let solution_candidates = match audit_results.into_iter().next() {
-            Some(audit_result) => audit_result.solution_candidates,
+            Some(audit_result) => audit_result.solution_candidates.unwrap(),
             None => {
                 continue;
             }
@@ -270,7 +270,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
             .unwrap();
             let solution_candidates = audit_results
                 .into_iter()
-                .map(|audit_result| audit_result.solution_candidates)
+                .map(|audit_result| audit_result.solution_candidates.unwrap())
                 .collect::<Vec<_>>();
 
             group.throughput(Throughput::Elements(sectors_count));

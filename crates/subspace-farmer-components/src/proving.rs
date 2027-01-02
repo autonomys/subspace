@@ -79,7 +79,8 @@ impl ProvingError {
             ProvingError::FailedToCreatePolynomialForRecord { .. } => false,
             ProvingError::FailedToCreateChunkWitness { .. } => false,
             ProvingError::FailedToDecodeSectorContentsMap(_) => false,
-            ProvingError::Io(_) => true,
+            // Only affects the sector that is being proven
+            ProvingError::Io(_) => false,
             ProvingError::RecordReadingError(error) => error.is_fatal(),
         }
     }

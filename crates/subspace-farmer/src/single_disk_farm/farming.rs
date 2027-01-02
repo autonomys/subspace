@@ -4,6 +4,8 @@
 //! be useful externally (for example for benchmarking purposes in CLI).
 
 pub mod rayon_files;
+#[cfg(test)]
+mod tests;
 
 use crate::farm::{
     AuditingDetails, FarmingError, FarmingNotification, ProvingDetails, ProvingResult,
@@ -32,7 +34,7 @@ use subspace_farmer_components::sector::SectorMetadataChecksummed;
 use subspace_kzg::Kzg;
 use subspace_proof_of_space::{Table, TableGenerator};
 use subspace_rpc_primitives::{SlotInfo, SolutionResponse};
-use tracing::{Span, debug, error, info, trace, warn};
+use tracing::{Span, debug, info, trace, warn};
 
 /// How many non-fatal errors should happen in a row before farm is considered non-operational
 const NON_FATAL_ERROR_LIMIT: usize = 10;
@@ -110,7 +112,11 @@ where
         Self(plot)
     }
 
-    /// Audit this plot
+    /// Audit this plot.
+    ///
+    /// Sectors that can't be audited or whose solution candidates can't be turned into solutions
+    /// are returned with an error, such that they can be replotted. An error for the whole plot is
+    /// only returned if none of the sectors can be audited.
     #[allow(clippy::type_complexity)]
     pub fn audit<'b, PosTable>(
         &'a self,
@@ -118,8 +124,11 @@ where
     ) -> Result<
         Vec<(
             SectorIndex,
-            impl ProvableSolutions<Item = Result<Solution<PublicKey>, ProvingError>>
-            + use<'a, PosTable, Plot>,
+            Result<
+                impl ProvableSolutions<Item = Result<Solution<PublicKey>, ProvingError>>
+                + use<'a, PosTable, Plot>,
+                FarmingError,
+            >,
         )>,
         AuditingError,
     >
@@ -149,10 +158,15 @@ where
 
         Ok(audit_results
             .into_iter()
-            .filter_map(|audit_results| {
-                let sector_index = audit_results.sector_index;
+            .filter_map(|audit_result| {
+                let sector_index = audit_result.sector_index;
+                let solution_candidates = match audit_result.solution_candidates {
+                    Ok(solution_candidates) => solution_candidates,
+                    Err(error) => {
+                        return Some((sector_index, Err(FarmingError::LowLevelAuditing(error))));
+                    }
+                };
 
-                let solution_candidates = audit_results.solution_candidates;
                 let is_post_cutover =
                     super::is_post_cutover(cutover, solution_candidates.history_size());
                 let table_generator = PosTable::generator_for(is_post_cutover);
@@ -168,13 +182,7 @@ where
                 let sector_solutions = match sector_solutions {
                     Ok(solutions) => solutions,
                     Err(error) => {
-                        warn!(
-                            %error,
-                            %sector_index,
-                            "Failed to turn solution candidates into solutions",
-                        );
-
-                        return None;
+                        return Some((sector_index, Err(FarmingError::LowLevelProving(error))));
                     }
                 };
 
@@ -182,7 +190,7 @@ where
                     return None;
                 }
 
-                Some((sector_index, sector_solutions))
+                Some((sector_index, Ok(sector_solutions)))
             })
             .collect())
     }
@@ -261,7 +269,7 @@ where
 
             debug!(%slot, sector_count = %sectors_metadata.len(), "Reading sectors");
 
-            let mut sectors_solutions = {
+            let audit_results = {
                 let sectors_being_modified = &*sectors_being_modified.read().await;
 
                 thread_pool
@@ -282,6 +290,39 @@ where
                     })
                     .map_err(FarmingError::LowLevelAuditing)?
             };
+
+            let mut sectors_solutions = Vec::with_capacity(audit_results.len());
+            for (sector_index, maybe_sector_solutions) in audit_results {
+                let error = match maybe_sector_solutions {
+                    Ok(sector_solutions) => {
+                        sectors_solutions.push((sector_index, sector_solutions));
+                        continue;
+                    }
+                    Err(error) => error,
+                };
+
+                if error.is_fatal() {
+                    return Err(error);
+                }
+
+                // Only this sector is affected, replotting overwrites data that can't be read or is
+                // corrupted
+                warn!(
+                    %slot,
+                    %sector_index,
+                    %error,
+                    "Failed to audit, scheduling sector for replotting"
+                );
+                if let Some(sector_metadata) = sectors_metadata.get(usize::from(sector_index)) {
+                    problematic_sectors.push((sector_index, sector_metadata.history_size));
+                }
+                if let Some(metrics) = &metrics {
+                    metrics.note_farming_error(&error);
+                }
+                handlers
+                    .farming_notification
+                    .call_simple(&FarmingNotification::NonFatalError(Arc::new(error)));
+            }
 
             sectors_solutions.sort_by(|a, b| {
                 let a_solution_distance =
@@ -326,7 +367,7 @@ where
                                 metrics
                                     .observe_proving_time(&start.elapsed(), ProvingResult::Failed);
                             }
-                            error!(
+                            warn!(
                                 %slot,
                                 %sector_index,
                                 %error,
@@ -438,7 +479,7 @@ where
             non_fatal_errors = 0;
         }
 
-        // Failed proving of a sector doesn't fail farming of the slot, so this runs
+        // Failed auditing or proving of a sector doesn't fail farming of the slot, so this runs
         // regardless of the result
         if !problematic_sectors.is_empty() {
             let mut sectors_metadata = sectors_metadata.write().await;

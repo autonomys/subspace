@@ -365,7 +365,7 @@ impl FarmingError {
         match self {
             FarmingError::FailedToSubscribeSlotInfo { .. } => true,
             FarmingError::FailedToGetFarmerInfo { .. } => true,
-            FarmingError::LowLevelAuditing(_) => true,
+            FarmingError::LowLevelAuditing(error) => error.is_fatal(),
             FarmingError::LowLevelProving(error) => error.is_fatal(),
             FarmingError::Io(_) => true,
             FarmingError::Decoded(error) => error.is_fatal,
