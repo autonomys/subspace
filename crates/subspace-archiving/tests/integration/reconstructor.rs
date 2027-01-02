@@ -777,24 +777,20 @@ fn block_that_starts_at_the_very_end_of_a_segment() {
     let erasure_coding = new_erasure_coding();
     let mut archiver = Archiver::new(Kzg::new(), erasure_coding.clone());
     let segment_overhead = Segment::default().encoded_size();
-    // Segment item enum variant and compact bytes length, which is 4 bytes for the first block
-    let first_block_item_overhead = 1 + 4;
-    // Leaves exactly enough space in the first segment for the enum variant and the compact bytes
-    // length of the second block, but not for any of its bytes
-    let second_block_item_overhead = 1 + 2;
+    // Segment item enum variant and compact bytes length, which is 4 bytes for both the first and
+    // the second block. There is exactly enough space left for this in the first segment after the
+    // first block, but not for any bytes of the second block. With less space than that left the
+    // segment would already be complete without the second block.
+    let block_item_overhead = 1 + 4;
     let block_0 = {
-        let mut block = vec![
-            0u8;
-            RecordedHistorySegment::SIZE
-                - segment_overhead
-                - first_block_item_overhead
-                - second_block_item_overhead
-        ];
+        let mut block =
+            vec![0u8; RecordedHistorySegment::SIZE - segment_overhead - block_item_overhead * 2];
         rand::rng().fill(block.as_mut_slice());
         block
     };
     let block_1 = {
-        let mut block = vec![0u8; 1024];
+        // The smallest block with 4 bytes long compact encoding of its length
+        let mut block = vec![0u8; 16 * 1024];
         rand::rng().fill(block.as_mut_slice());
         block
     };
