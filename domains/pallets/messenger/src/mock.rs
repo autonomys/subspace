@@ -112,7 +112,7 @@ macro_rules! impl_runtime {
             type OnXDMRewards = ();
             type MmrHash = H256;
             type MmrProofVerifier = ();
-            type StorageKeys = ();
+            type StorageKeys = $crate::mock::MockStorageKeys;
             type DomainOwner = ();
             type ChannelReserveFee = ChannelReserveFee;
             type ChannelInitReservePortion = ChannelInitReservePortion;
@@ -254,6 +254,39 @@ impl EndpointHandler<MessageId> for MockEndpoint {
 
     fn message_response_weight(&self) -> Weight {
         Weight::zero()
+    }
+}
+
+/// Derives message storage keys from the `Messenger` pallet's storage layout.
+pub struct MockStorageKeys;
+
+impl sp_messenger::StorageKeys for MockStorageKeys {
+    fn confirmed_domain_block_storage_key(_domain_id: sp_domains::DomainId) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn outbox_storage_key(
+        _chain_id: ChainId,
+        message_key: sp_messenger::messages::MessageKey,
+    ) -> Option<Vec<u8>> {
+        Some(
+            frame_support::storage::storage_prefix(b"Messenger", b"Outbox")
+                .into_iter()
+                .chain(parity_scale_codec::Encode::encode(&message_key))
+                .collect(),
+        )
+    }
+
+    fn inbox_responses_storage_key(
+        _chain_id: ChainId,
+        message_key: sp_messenger::messages::MessageKey,
+    ) -> Option<Vec<u8>> {
+        Some(
+            frame_support::storage::storage_prefix(b"Messenger", b"InboxResponses")
+                .into_iter()
+                .chain(parity_scale_codec::Encode::encode(&message_key))
+                .collect(),
+        )
     }
 }
 

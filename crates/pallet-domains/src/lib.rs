@@ -12,6 +12,8 @@ pub mod block_tree;
 pub mod bundle_storage_fund;
 pub mod domain_registry;
 pub mod extensions;
+#[cfg(test)]
+mod fraud_proof_tests;
 #[cfg(feature = "fuzz")]
 pub mod fuzz;
 pub mod migrations;

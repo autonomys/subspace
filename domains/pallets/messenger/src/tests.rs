@@ -22,11 +22,12 @@ use sp_domains::DomainAllowlistUpdates;
 use sp_domains::proof_provider_and_verifier::{StorageProofVerifier, VerificationError};
 use sp_messenger::endpoint::{Endpoint, EndpointPayload, EndpointRequest, Sender};
 use sp_messenger::messages::{
-    BlockMessagesQuery, ChainId, ChannelOpenParamsV1, CrossDomainMessage, MessageWeightTag,
-    PayloadV1, Proof, ProtocolMessageRequest, RequestResponse, VersionedPayload,
+    BlockMessagesQuery, ChainId, ChannelOpenParamsV1, CrossDomainMessage, Message,
+    MessageWeightTag, PayloadV1, Proof, ProtocolMessageRequest, RequestResponse, VersionedPayload,
 };
 use sp_mmr_primitives::{EncodableOpaqueLeaf, LeafProof as MmrProof};
 use sp_runtime::traits::{Convert, Zero};
+use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
 use sp_subspace_mmr::ConsensusChainMmrLeafProof;
 use sp_trie::StorageProof;
 use std::collections::BTreeSet;
@@ -1923,4 +1924,145 @@ mod benchmark_fixtures_gen {
         )
         .unwrap();
     }
+}
+
+/// Validates an XDM on `chain_a` whose proof is for `proven_message`, stored by the consensus chain.
+fn validate_proven_message(
+    proven_message: &Message<Balance>,
+    src_chain_id: ChainId,
+    dst_chain_id: ChainId,
+    is_response: bool,
+) -> Result<Message<Balance>, TransactionValidityError> {
+    let channel_id = ChannelId::zero();
+    let nonce = Nonce::zero();
+    let message_key = (chain_a::SelfChainId::get(), channel_id, nonce);
+
+    let mut consensus_ext = consensus_chain::new_test_ext();
+    consensus_ext.execute_with(|| {
+        if is_response {
+            InboxResponses::<consensus_chain::Runtime>::insert(message_key, proven_message);
+        } else {
+            Outbox::<consensus_chain::Runtime>::insert(message_key, proven_message);
+        }
+    });
+    let storage_proof = if is_response {
+        storage_proof_of_inbox_message_responses::<consensus_chain::Runtime>
+    } else {
+        storage_proof_of_outbox_messages::<consensus_chain::Runtime>
+    };
+    let (consensus_state_root, _, message_proof) =
+        storage_proof(consensus_ext.as_backend(), message_key.0, channel_id, nonce);
+
+    let xdm = CrossDomainMessage {
+        src_chain_id,
+        dst_chain_id,
+        channel_id,
+        nonce,
+        proof: Proof::Consensus {
+            consensus_chain_mmr_proof: default_consensus_proof(),
+            message_proof,
+        },
+        weight_tag: MessageWeightTag::ProtocolChannelOpen,
+    };
+
+    chain_a::new_test_ext().execute_with(|| {
+        let validated = if is_response {
+            // A response is only accepted on an existing channel.
+            Channels::<chain_a::Runtime>::insert(
+                src_chain_id,
+                channel_id,
+                Channel {
+                    channel_id,
+                    state: ChannelState::Open,
+                    next_inbox_nonce: Nonce::zero(),
+                    next_outbox_nonce: Nonce::one(),
+                    latest_response_received_message_nonce: None,
+                    max_outgoing_messages: 25,
+                    maybe_owner: None,
+                    channel_reserve_fee: 0,
+                },
+            );
+            Pallet::<chain_a::Runtime>::validate_relay_message_response(&xdm, consensus_state_root)
+        } else {
+            Pallet::<chain_a::Runtime>::validate_relay_message(&xdm, consensus_state_root)
+        };
+        validated.map(|validated| validated.message)
+    })
+}
+
+fn assert_proven_message_must_match_the_xdm(is_response: bool) {
+    let consensus_id = consensus_chain::SelfChainId::get();
+    let domain_id = chain_a::SelfChainId::get();
+    let other_domain_id = chain_b::SelfChainId::get();
+
+    // A `ChannelOpen` from the consensus chain to the domain.
+    let message = consensus_chain::new_test_ext().execute_with(|| {
+        ChainAllowlist::<consensus_chain::Runtime>::put(BTreeSet::from([domain_id]));
+        assert_ok!(Pallet::<consensus_chain::Runtime>::initiate_channel(
+            consensus_chain::RuntimeOrigin::signed(USER_ACCOUNT),
+            domain_id,
+        ));
+        Outbox::<consensus_chain::Runtime>::get((domain_id, ChannelId::zero(), Nonce::zero()))
+            .unwrap()
+    });
+
+    assert_eq!(
+        validate_proven_message(&message, consensus_id, domain_id, is_response),
+        Ok(message.clone()),
+        "a message that matches the XDM must be accepted"
+    );
+
+    let mismatches = [
+        ("source chain", message.clone(), domain_id, domain_id),
+        (
+            "XDM destination chain",
+            message.clone(),
+            consensus_id,
+            other_domain_id,
+        ),
+        (
+            "message destination chain",
+            Message {
+                dst_chain_id: other_domain_id,
+                ..message.clone()
+            },
+            consensus_id,
+            domain_id,
+        ),
+        (
+            "channel",
+            Message {
+                channel_id: ChannelId::one(),
+                ..message.clone()
+            },
+            consensus_id,
+            domain_id,
+        ),
+        (
+            "nonce",
+            Message {
+                nonce: Nonce::one(),
+                ..message
+            },
+            consensus_id,
+            domain_id,
+        ),
+    ];
+    for (mismatch, proven_message, src_chain_id, dst_chain_id) in mismatches {
+        assert_eq!(
+            validate_proven_message(&proven_message, src_chain_id, dst_chain_id, is_response),
+            Err(InvalidTransaction::BadProof.into()),
+            "a mismatched {mismatch} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_relay_message_rejects_a_proven_message_that_does_not_match_the_xdm() {
+    assert_proven_message_must_match_the_xdm(false);
+}
+
+#[test]
+fn test_relay_message_response_rejects_a_proven_message_that_does_not_match_the_xdm() {
+    assert_proven_message_must_match_the_xdm(true);
 }

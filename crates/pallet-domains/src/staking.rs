@@ -1733,9 +1733,9 @@ pub(crate) mod tests {
     };
     use crate::staking::{
         DomainEpoch, Error as StakingError, Operator, OperatorConfig, OperatorDeregisteredInfo,
-        OperatorStatus, SharePrice, StakingSummary, do_convert_previous_epoch_withdrawal,
-        do_mark_operators_as_slashed, do_nominate_operator, do_reward_operators, do_unlock_funds,
-        do_withdraw_stake,
+        OperatorStatus, SharePrice, StakingSummary, do_convert_previous_epoch_deposits,
+        do_convert_previous_epoch_withdrawal, do_mark_operators_as_slashed, do_nominate_operator,
+        do_reward_operators, do_unlock_funds, do_withdraw_stake,
     };
     use crate::staking_epoch::{do_finalize_domain_current_epoch, do_slash_operator};
     use crate::tests::new_test_ext;
@@ -4802,5 +4802,372 @@ pub(crate) mod tests {
             total_stake = total_stake.checked_sub(to_unlock_stake).unwrap();
         }
         assert_eq!(total_shares, 0);
+    }
+
+    /// Unlocking a withdrawal keeps the hold of a pending deposit, and slashing the operator afterwards
+    /// succeeds.
+    #[test]
+    fn unlock_funds_preserves_pending_deposit_hold() {
+        let domain_id = DomainId::new(0);
+        let operator_account = 1u128;
+        let nominator_account = 2u128;
+        let operator_free_balance = 250 * AI3;
+        let operator_stake = 200 * AI3;
+        let nominator_free_balance = 150 * AI3;
+        let nominator_stake = 100 * AI3;
+        let min_nominator_stake = 10 * AI3;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let (operator_id, _) = register_operator(
+                domain_id,
+                operator_account,
+                operator_free_balance,
+                operator_stake,
+                min_nominator_stake,
+                pair.public(),
+                Default::default(),
+                BTreeMap::from_iter([(
+                    nominator_account,
+                    (nominator_free_balance, nominator_stake),
+                )]),
+            );
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            // Accrue rewards so the nominator's shares are worth more than the held funds.
+            do_reward_operators::<Test>(
+                domain_id,
+                OperatorRewardSource::Dummy,
+                vec![operator_id].into_iter(),
+                20 * AI3,
+            )
+            .unwrap();
+
+            // Convert the nominator's pending deposit into shares, then withdraw all of them.
+            let current_epoch_index = DomainStakingSummary::<Test>::get(domain_id)
+                .unwrap()
+                .current_epoch_index;
+            Deposits::<Test>::try_mutate(
+                operator_id,
+                nominator_account,
+                |maybe_deposit| -> Result<(), StakingError> {
+                    let deposit = maybe_deposit
+                        .as_mut()
+                        .ok_or(StakingError::UnknownNominator)?;
+                    do_convert_previous_epoch_deposits::<Test>(
+                        operator_id,
+                        deposit,
+                        current_epoch_index,
+                    )
+                },
+            )
+            .unwrap();
+            let nominator_shares = Deposits::<Test>::get(operator_id, nominator_account)
+                .unwrap()
+                .known
+                .shares;
+            assert!(!nominator_shares.is_zero());
+            do_withdraw_stake::<Test>(operator_id, nominator_account, nominator_shares).unwrap();
+
+            // Record the epoch share price; the withdrawal converts at that price (with gains).
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            // A pending deposit in the current epoch shares the same hold as the staked funds.
+            do_nominate_operator::<Test>(operator_id, nominator_account, 40 * AI3).unwrap();
+
+            // The withdrawal is worth more than the held stake, so the gains are minted and the pending deposit
+            // stays held.
+            HeadDomainNumber::<Test>::set(domain_id, 1_000_000);
+            do_unlock_funds::<Test>(operator_id, nominator_account).unwrap();
+
+            let deposit_on_hold = DepositOnHold::<Test>::get((operator_id, nominator_account));
+            let pending = Deposits::<Test>::get(operator_id, nominator_account)
+                .unwrap()
+                .pending
+                .unwrap()
+                .amount;
+            assert!(
+                deposit_on_hold >= pending,
+                "the unlock must keep the pending deposit fully held \
+                 ({deposit_on_hold} held >= {pending} pending)"
+            );
+
+            // Mark the operator as pending slash.
+            do_mark_operators_as_slashed::<Test>(
+                vec![operator_id],
+                SlashedReason::InvalidBundle(1),
+            )
+            .unwrap();
+            assert!(
+                PendingSlashes::<Test>::get(domain_id)
+                    .unwrap_or_default()
+                    .contains(&operator_id)
+            );
+
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
+            ));
+            assert!(
+                !PendingSlashes::<Test>::get(domain_id)
+                    .unwrap_or_default()
+                    .contains(&operator_id),
+                "the slashed operator must be removed from PendingSlashes"
+            );
+
+            // A further slash pass has nothing left to process.
+            assert_eq!(
+                do_slash_operator::<Test>(domain_id, MAX_NOMINATORS_TO_SLASH),
+                Ok(0),
+            );
+        });
+    }
+
+    /// A pending deposit stays held when its epoch share price exists but it isn't converted yet.
+    #[test]
+    fn unlock_funds_preserves_pending_deposit_hold_with_known_share_price() {
+        let domain_id = DomainId::new(0);
+        let operator_account = 1u128;
+        let nominator_account = 2u128;
+        let operator_free_balance = 250 * AI3;
+        let operator_stake = 200 * AI3;
+        let nominator_free_balance = 150 * AI3;
+        let nominator_stake = 100 * AI3;
+        let min_nominator_stake = 10 * AI3;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let (operator_id, _) = register_operator(
+                domain_id,
+                operator_account,
+                operator_free_balance,
+                operator_stake,
+                min_nominator_stake,
+                pair.public(),
+                Default::default(),
+                BTreeMap::from_iter([(
+                    nominator_account,
+                    (nominator_free_balance, nominator_stake),
+                )]),
+            );
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            // Accrue enough rewards that the withdrawal is worth more than the held stake, even
+            // after the storage fee is skimmed from it.
+            do_reward_operators::<Test>(
+                domain_id,
+                OperatorRewardSource::Dummy,
+                vec![operator_id].into_iter(),
+                100 * AI3,
+            )
+            .unwrap();
+
+            // Convert the initial deposit into shares and withdraw all of them.
+            let current_epoch_index = DomainStakingSummary::<Test>::get(domain_id)
+                .unwrap()
+                .current_epoch_index;
+            Deposits::<Test>::try_mutate(
+                operator_id,
+                nominator_account,
+                |maybe_deposit| -> Result<(), StakingError> {
+                    let deposit = maybe_deposit
+                        .as_mut()
+                        .ok_or(StakingError::UnknownNominator)?;
+                    do_convert_previous_epoch_deposits::<Test>(
+                        operator_id,
+                        deposit,
+                        current_epoch_index,
+                    )
+                },
+            )
+            .unwrap();
+            let nominator_shares = Deposits::<Test>::get(operator_id, nominator_account)
+                .unwrap()
+                .known
+                .shares;
+            do_withdraw_stake::<Test>(operator_id, nominator_account, nominator_shares).unwrap();
+
+            // Nominate in the current epoch and end it: the share price exists, but the deposit
+            // is still pending because conversion is lazy.
+            do_nominate_operator::<Test>(operator_id, nominator_account, 40 * AI3).unwrap();
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            let pending_deposit = Deposits::<Test>::get(operator_id, nominator_account)
+                .unwrap()
+                .pending
+                .expect("the epoch transition must not convert the pending deposit");
+            assert!(
+                OperatorEpochSharePrice::<Test>::get(
+                    operator_id,
+                    pending_deposit.effective_domain_epoch,
+                )
+                .is_some(),
+                "the pending deposit's epoch share price must exist"
+            );
+
+            let withdrawal = Withdrawals::<Test>::get(operator_id, nominator_account)
+                .expect("the withdrawal must exist");
+            let withdrawal_in_shares = withdrawal
+                .withdrawal_in_shares
+                .expect("the withdrawal must still be in shares");
+            let share_price = OperatorEpochSharePrice::<Test>::get(
+                operator_id,
+                withdrawal_in_shares.domain_epoch,
+            )
+            .expect("the withdrawal's epoch share price must exist");
+            let unlocked_amount = share_price.shares_to_stake::<Test>(withdrawal_in_shares.shares);
+
+            let hold_before = DepositOnHold::<Test>::get((operator_id, nominator_account));
+            let free_before = <Test as Config>::Currency::free_balance(nominator_account);
+            assert!(hold_before >= pending_deposit.amount);
+
+            HeadDomainNumber::<Test>::set(domain_id, 1_000_000);
+            do_unlock_funds::<Test>(operator_id, nominator_account).unwrap();
+
+            let hold_after = DepositOnHold::<Test>::get((operator_id, nominator_account));
+            let free_after = <Test as Config>::Currency::free_balance(nominator_account);
+            assert_eq!(
+                hold_after, pending_deposit.amount,
+                "the release must leave exactly the pending deposit held"
+            );
+            let released = hold_before - hold_after;
+            let free_delta = free_after - free_before;
+            assert_eq!(
+                free_delta,
+                unlocked_amount + withdrawal_in_shares.storage_fee_refund,
+                "the nominator must receive the unlocked stake plus the storage fee refund"
+            );
+            let minted = free_delta - withdrawal_in_shares.storage_fee_refund - released;
+            assert_eq!(
+                released + minted,
+                unlocked_amount,
+                "release plus mint must equal the unlocked withdrawal amount"
+            );
+            assert!(
+                !minted.is_zero(),
+                "the withdrawal gains above the held stake must be minted"
+            );
+            assert_eq!(
+                Deposits::<Test>::get(operator_id, nominator_account)
+                    .unwrap()
+                    .pending,
+                Some(pending_deposit),
+                "the pending deposit must remain unconverted"
+            );
+        });
+    }
+
+    /// Slashing succeeds when the hold is smaller than the pending deposit.
+    #[test]
+    fn slash_saturates_for_a_legacy_shortfall() {
+        let domain_id = DomainId::new(0);
+        let operator_account = 1u128;
+        let nominator_account = 2u128;
+        let operator_free_balance = 250 * AI3;
+        let operator_stake = 200 * AI3;
+        let nominator_free_balance = 150 * AI3;
+        let nominator_stake = 100 * AI3;
+        let min_nominator_stake = 10 * AI3;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let (operator_id, _) = register_operator(
+                domain_id,
+                operator_account,
+                operator_free_balance,
+                operator_stake,
+                min_nominator_stake,
+                pair.public(),
+                Default::default(),
+                BTreeMap::from_iter([(
+                    nominator_account,
+                    (nominator_free_balance, nominator_stake),
+                )]),
+            );
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            // A pending deposit in the current epoch.
+            do_nominate_operator::<Test>(operator_id, nominator_account, 40 * AI3).unwrap();
+            let pending_deposit = Deposits::<Test>::get(operator_id, nominator_account)
+                .unwrap()
+                .pending
+                .unwrap();
+
+            // Reduce the hold below the pending deposit.
+            let remaining_hold = pending_deposit.amount - 1;
+            DepositOnHold::<Test>::insert((operator_id, nominator_account), remaining_hold);
+            let free_before = <Test as Config>::Currency::free_balance(nominator_account);
+
+            do_mark_operators_as_slashed::<Test>(
+                vec![operator_id],
+                SlashedReason::InvalidBundle(1),
+            )
+            .unwrap();
+            assert!(
+                PendingSlashes::<Test>::get(domain_id)
+                    .unwrap_or_default()
+                    .contains(&operator_id)
+            );
+
+            assert_ok!(do_slash_operator::<Test>(
+                domain_id,
+                MAX_NOMINATORS_TO_SLASH
+            ));
+            assert!(
+                !PendingSlashes::<Test>::get(domain_id)
+                    .unwrap_or_default()
+                    .contains(&operator_id),
+                "the slashed operator must be removed from PendingSlashes"
+            );
+            assert_eq!(
+                do_slash_operator::<Test>(domain_id, MAX_NOMINATORS_TO_SLASH),
+                Ok(0),
+            );
+            assert_eq!(
+                <Test as Config>::Currency::free_balance(nominator_account) - free_before,
+                remaining_hold + pending_deposit.storage_fee_deposit,
+                "the nominator must get back the remaining hold and the storage fee deposit"
+            );
+        });
+    }
+
+    /// An operator with shares but no stake can't be slashed.
+    #[test]
+    fn slash_fails_for_shares_without_stake() {
+        let domain_id = DomainId::new(0);
+        let operator_account = 1u128;
+        let pair = OperatorPair::from_seed(&[0; 32]);
+
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let (operator_id, _) = register_operator(
+                domain_id,
+                operator_account,
+                250 * AI3,
+                200 * AI3,
+                10 * AI3,
+                pair.public(),
+                Default::default(),
+                BTreeMap::new(),
+            );
+            do_finalize_domain_current_epoch::<Test>(domain_id).unwrap();
+
+            Operators::<Test>::mutate(operator_id, |maybe_operator| {
+                maybe_operator.as_mut().unwrap().current_total_stake = Zero::zero();
+            });
+
+            do_mark_operators_as_slashed::<Test>(
+                vec![operator_id],
+                SlashedReason::InvalidBundle(1),
+            )
+            .unwrap();
+            assert_eq!(
+                do_slash_operator::<Test>(domain_id, MAX_NOMINATORS_TO_SLASH),
+                Err(StakingError::ZeroSharePrice),
+            );
+        });
     }
 }
